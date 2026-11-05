@@ -1200,6 +1200,11 @@ with st.sidebar:
 
 
 
+    st.markdown(
+        '<div style="padding:12px 4px;text-align:center;font-size:12px;opacity:.65;">Website by <a href="https://triskelion.vercel.app" target="_blank" rel="noopener noreferrer">Triskelion Inc.</a></div>',
+        unsafe_allow_html=True,
+    )
+
 @st.dialog("Start a new episode", width="large")
 def start_new_episode_dialog():
     selected_series_filter = st.session_state.get("selected_series_filter", "")
