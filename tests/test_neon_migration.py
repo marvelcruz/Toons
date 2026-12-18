@@ -13,7 +13,7 @@ from streamlit.testing.v1 import AppTest
 
 import db
 from google_auth import google_admin_subject
-from migrate_to_neon import copy_object
+from migrate_to_neon import copy_object, row_query
 from neon_store import NeonWorkspace
 
 
@@ -69,6 +69,11 @@ class NeonMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "differs from the source"):
             copy_object(source, target, "source", "target", "file.png", (6, '"abc"'))
         target.put_object.assert_not_called()
+
+    def test_usage_history_can_keep_legacy_uuid_or_integer_ids(self):
+        statement = row_query("ai_usage_events", ["id", "outcome"]).as_string()
+        self.assertIn("id::text AS id", statement)
+        self.assertTrue(statement.endswith("ORDER BY id::text"))
 
     def test_workspace_client_forbids_unsigned_in_neon_mode(self):
         with (

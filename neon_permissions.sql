@@ -14,7 +14,7 @@ grant update on public.projects, public.catalog_people, public.catalog_series,
   public.project_catalog_links, public.references_library, public.style_reference_sources
   to toons_app;
 grant delete on public.catalog_story_people, public.catalog_episodes to toons_app;
-grant usage on sequence public.references_library_id_seq, public.ai_usage_events_id_seq to toons_app;
+grant usage on sequence public.references_library_id_seq to toons_app;
 
 grant select on toons_private.migration_check to toons_app;
 grant select, insert, update on toons_private.ai_request_budgets to toons_app;

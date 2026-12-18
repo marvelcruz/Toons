@@ -42,10 +42,16 @@ def columns(connection, table):
 
 def row_query(table, selected):
     keys = PRIMARY_KEYS.get(table, ("id",))
+    # Older installations can use either UUID or integer IDs for usage events.
+    usage_id = sql.SQL("id::text")
     return sql.SQL("SELECT {} FROM {} ORDER BY {}").format(
-        sql.SQL(", ").join(map(sql.Identifier, selected)),
+        sql.SQL(", ").join(
+            usage_id + sql.SQL(" AS id") if table == "ai_usage_events" and column == "id"
+            else sql.Identifier(column)
+            for column in selected
+        ),
         sql.Identifier("public", table),
-        sql.SQL(", ").join(map(sql.Identifier, keys)),
+        usage_id if table == "ai_usage_events" else sql.SQL(", ").join(map(sql.Identifier, keys)),
     )
 
 
