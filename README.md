@@ -88,7 +88,8 @@ Streamlit server uses a restricted Postgres role and private S3 credentials.
    ```
 
 3. Set `TOONS_GOOGLE_ADMIN_EMAIL` to the authorized account and the runtime Neon
-   variables from `.env.example` in Render. Use bucket-scoped S3 permissions.
+   variables from `.env.example` in Render. Use a storage credential scoped to
+   the dedicated production branch.
    Set `TOONS_BACKEND=neon` when deploying the verified copy. Before creating
    new work, sign in and check a saved episode, narration, and a reference image.
    Keep the source Supabase project available for rollback during verification.

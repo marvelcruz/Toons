@@ -6,9 +6,13 @@ import json
 import os
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from tempfile import TemporaryFile
+from unittest.mock import patch
 
+import requests
 from botocore.exceptions import ClientError
 from dotenv import dotenv_values
 from psycopg import sql
@@ -133,6 +137,22 @@ def referenced_paths(source, table_columns):
     return {path for path in paths if path}
 
 
+def storage_signing_clock():
+    """Use the verified Neon endpoint's UTC time for this migration process."""
+    endpoint = os.environ["TOONS_NEON_S3_ENDPOINT"]
+    if not endpoint.startswith("https://"):
+        raise ValueError("The storage clock requires an HTTPS endpoint.")
+    response = requests.head(endpoint, allow_redirects=False, timeout=10)
+    server_now = parsedate_to_datetime(response.headers["Date"])
+    offset = server_now - datetime.now(timezone.utc)
+
+    def current_datetime(remove_tzinfo=True):
+        adjusted = datetime.now(timezone.utc) + offset
+        return adjusted.replace(tzinfo=None) if remove_tzinfo else adjusted
+
+    return patch("botocore.auth.get_current_datetime", current_datetime)
+
+
 def migrate(*, dry_run):
     source_dsn = os.environ["TOONS_SOURCE_DATABASE_URL"]
     destination_dsn = os.environ["TOONS_NEON_MIGRATION_DATABASE_URL"]
@@ -246,6 +266,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Check source data and destination access without writes.")
     parser.add_argument("--env-file", type=Path, help="Read migration credentials from a private dotenv file.")
+    parser.add_argument("--use-storage-clock", action="store_true", help="Sign uploads using Neon time when the local clock is incorrect.")
     args = parser.parse_args()
     try:
         if args.env_file:
@@ -254,7 +275,11 @@ if __name__ == "__main__":
             for key, value in dotenv_values(args.env_file, interpolate=False).items():
                 if value is not None and key.startswith(("TOONS_SOURCE_", "TOONS_NEON_")):
                     os.environ.setdefault(key, value)
-        migrate(dry_run=args.dry_run)
+        if args.use_storage_clock:
+            with storage_signing_clock():
+                migrate(dry_run=args.dry_run)
+        else:
+            migrate(dry_run=args.dry_run)
     except KeyError as exc:
         print(f"Missing migration setting: {exc.args[0]}", file=sys.stderr)
         raise SystemExit(1)
