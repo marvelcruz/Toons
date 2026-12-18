@@ -211,7 +211,13 @@ alter table public.projects
   add column if not exists preparation_expires_at timestamptz;
 alter table public.catalog_people
   add column if not exists production_status text default 'not_started',
-  add column if not exists completed_at timestamptz;
+  add column if not exists completed_at timestamptz,
+  add column if not exists ai_studio_audio_status text,
+  add column if not exists flow_reference_asset_status text,
+  add column if not exists flow_scene_prompt_status text,
+  add column if not exists animation_status text,
+  add column if not exists final_edit_status text,
+  add column if not exists ready_status text;
 
 create schema if not exists toons_private;
 revoke all on schema toons_private from public;

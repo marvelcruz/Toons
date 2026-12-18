@@ -32,6 +32,8 @@ PRIMARY_KEYS = {
 RESET_COLUMNS = {"preparation_run_id", "preparation_expires_at"}
 FREE_STORAGE_BYTES = 5_000_000_000
 FREE_DATABASE_BYTES = 1_000_000_000
+PROJECT_TABLES = ("project_catalog_links", "project_assets", "references_library", "episode_metrics")
+WORKSPACE_TABLES = {"style_reference_sources", "ai_usage_events"}
 
 
 def columns(connection, table):
@@ -44,23 +46,29 @@ def columns(connection, table):
     )]
 
 
-def row_query(table, selected):
+def row_query(table, selected, filter_column=None):
     keys = PRIMARY_KEYS.get(table, ("id",))
     # Older installations can use either UUID or integer IDs for usage events.
     usage_id = sql.SQL("id::text")
-    return sql.SQL("SELECT {} FROM {} ORDER BY {}").format(
+    where = (
+        sql.SQL(" WHERE {} = ANY(%s)").format(sql.Identifier(filter_column))
+        if filter_column else sql.SQL("")
+    )
+    return sql.SQL("SELECT {} FROM {}{} ORDER BY {}").format(
         sql.SQL(", ").join(
             usage_id + sql.SQL(" AS id") if table == "ai_usage_events" and column == "id"
             else sql.Identifier(column)
             for column in selected
         ),
         sql.Identifier("public", table),
+        where,
         usage_id if table == "ai_usage_events" else sql.SQL(", ").join(map(sql.Identifier, keys)),
     )
 
 
-def table_summary(connection, table, selected, insert_into=None):
-    ordered_rows = row_query(table, selected)
+def table_summary(connection, table, selected, scope, insert_into=None):
+    column, identifiers = scope
+    ordered_rows = row_query(table, selected, column)
     digest = hashlib.sha256()
     count = 0
     if insert_into is not None:
@@ -69,7 +77,7 @@ def table_summary(connection, table, selected, insert_into=None):
             sql.SQL(", ").join(sql.Placeholder() for _ in selected),
         )
     with connection.cursor(name=f"toons_copy_{table}") as reader:
-        reader.execute(ordered_rows)
+        reader.execute(ordered_rows, (list(identifiers),))
         while batch := reader.fetchmany(200):
             for row in batch:
                 digest.update(json.dumps(row, default=str, sort_keys=True, separators=(",", ":")).encode())
@@ -125,16 +133,75 @@ def copy_object(source, target, source_bucket, target_bucket, key, expected):
         return size, digest
 
 
-def referenced_paths(source, table_columns):
-    paths = set()
-    if "project_assets" in table_columns:
-        paths.update(row["storage_path"] for row in source.execute("SELECT storage_path FROM public.project_assets"))
-    for row in source.execute("SELECT image_path, metadata_json FROM public.references_library"):
-        paths.add(row["image_path"])
+def scoped_rows(source, table, column, identifiers):
+    return source.execute(
+        sql.SQL("SELECT * FROM {} WHERE {} = ANY(%s)").format(
+            sql.Identifier("public", table), sql.Identifier(column),
+        ),
+        (list(identifiers),),
+    )
+
+
+def selected_scope(source, table_columns, project_ids):
+    project_signature = {"id", "story_name", "bible_reference", "target_minutes", "script_json", "scenes_json"}
+    if not project_signature.issubset(table_columns.get("projects", ())):
+        raise RuntimeError("The source projects table does not match the Toons schema.")
+    selected = set(project_ids)
+    existing = {row["id"] for row in scoped_rows(source, "projects", "id", selected)}
+    if existing != selected:
+        raise RuntimeError("One or more verified Toons project IDs are missing from the source.")
+    scope = {"projects": ("id", selected)}
+    scope.update({table: ("project_id", selected) for table in PROJECT_TABLES if table in table_columns})
+    links = list(scoped_rows(source, "project_catalog_links", "project_id", selected))
+    def linked_ids(rows, column):
+        return {row[column] for row in rows if row.get(column)}
+
+    episodes = linked_ids(links, "catalog_episode_id")
+    stories = linked_ids(links, "catalog_story_id")
+    people = linked_ids(links, "catalog_person_id")
+    if "catalog_episodes" in table_columns:
+        scope["catalog_episodes"] = ("id", episodes)
+        stories |= linked_ids(scoped_rows(source, "catalog_episodes", "id", episodes), "story_id")
+    if "catalog_story_people" in table_columns:
+        scope["catalog_story_people"] = ("story_id", stories)
+        people |= linked_ids(scoped_rows(source, "catalog_story_people", "story_id", stories), "catalog_person_id")
+    if "catalog_stories" in table_columns:
+        scope["catalog_stories"] = ("id", stories)
+    scope["catalog_people"] = ("id", people)
+    scope["catalog_series"] = ("id", linked_ids(links, "catalog_series_id"))
+    return scope
+
+
+def referenced_paths(source, scope):
+    by_project = set()
+    if "project_assets" in scope:
+        by_project.update((row["project_id"], row["storage_path"]) for row in scoped_rows(
+            source, "project_assets", *scope["project_assets"],
+        ))
+    for row in scoped_rows(source, "references_library", *scope["references_library"]):
+        by_project.add((row["project_id"], row["image_path"]))
         metadata = row["metadata_json"]
         if isinstance(metadata, dict) and isinstance(metadata.get("reference_images"), list):
-            paths.update(path for path in metadata["reference_images"] if isinstance(path, str))
-    return {path for path in paths if path}
+            by_project.update(
+                (row["project_id"], path) for path in metadata["reference_images"] if isinstance(path, str)
+            )
+    paths = set()
+    for project_id, path in by_project:
+        if not path:
+            continue
+        first, separator, remainder = path.partition("/")
+        if first != project_id or not separator or not remainder or any(
+            part in {"", ".", ".."} for part in remainder.split("/")
+        ) or "\\" in path:
+            raise RuntimeError("A file reference does not match its Toons project folder.")
+        paths.add(path)
+    return paths
+
+
+def scoped_inventory(inventory, paths):
+    if paths.difference(inventory):
+        raise RuntimeError("One or more verified Toons files are absent from the source bucket.")
+    return {key: inventory[key] for key in paths}
 
 
 def storage_signing_clock():
@@ -153,7 +220,7 @@ def storage_signing_clock():
     return patch("botocore.auth.get_current_datetime", current_datetime)
 
 
-def migrate(*, dry_run):
+def migrate(*, dry_run, project_ids):
     source_dsn = os.environ["TOONS_SOURCE_DATABASE_URL"]
     destination_dsn = os.environ["TOONS_NEON_MIGRATION_DATABASE_URL"]
     if source_dsn == destination_dsn:
@@ -176,6 +243,8 @@ def migrate(*, dry_run):
         destination.execute("SET LOCAL TIME ZONE 'UTC'")
         table_columns = {}
         for table in APP_TABLES:
+            if table in WORKSPACE_TABLES:
+                continue
             available = columns(source, table)
             if not available and table in OPTIONAL_TABLES:
                 continue
@@ -183,18 +252,19 @@ def migrate(*, dry_run):
                 raise RuntimeError(f"Expected table {table} is missing from the source.")
             table_columns[table] = [c for c in available if c not in RESET_COLUMNS]
 
-        inventory = object_inventory(source_storage, source_bucket)
+        scope = selected_scope(source, table_columns, project_ids)
+        source_keys = object_inventory(source_storage, source_bucket)
+        inventory = scoped_inventory(source_keys, referenced_paths(source, scope))
         bytes_total = sum(size for size, _ in inventory.values())
         if bytes_total > FREE_STORAGE_BYTES:
             raise RuntimeError("The source files exceed the Neon Free storage allowance.")
-        if referenced_paths(source, table_columns).difference(inventory):
-            raise RuntimeError("One or more saved project files are absent from the source bucket.")
-        print(f"Source inventory: {len(inventory)} objects, {bytes_total:,} bytes.")
+        print(f"Verified scope: {len(scope['projects'][1])} projects, {len(inventory)} files, {bytes_total:,} bytes.")
+        print(f"Files outside the selected scope: {len(source_keys) - len(inventory)}.")
 
         if dry_run:
             target_storage.head_bucket(Bucket=target_bucket)
             for table, selected in table_columns.items():
-                count = table_summary(source, table, selected)["rows"]
+                count = table_summary(source, table, selected, scope[table])["rows"]
                 print(f"{table}: {count} rows")
             return
 
@@ -217,8 +287,8 @@ def migrate(*, dry_run):
 
         summaries = {}
         for table, selected in table_columns.items():
-            summary = table_summary(source, table, selected, insert_into=destination)
-            if table_summary(destination, table, selected) != summary:
+            summary = table_summary(source, table, selected, scope[table], insert_into=destination)
+            if table_summary(destination, table, selected, scope[table]) != summary:
                 raise RuntimeError(f"Row verification failed for {table}.")
             if "id" in selected:
                 sequence = destination.execute(
@@ -245,10 +315,12 @@ def migrate(*, dry_run):
         source.rollback()
         source.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         source.execute("SET LOCAL TIME ZONE 'UTC'")
-        if object_inventory(source_storage, source_bucket) != inventory:
+        if selected_scope(source, table_columns, project_ids) != scope:
+            raise RuntimeError("The selected Toons relationships changed during the migration.")
+        if scoped_inventory(object_inventory(source_storage, source_bucket), referenced_paths(source, scope)) != inventory:
             raise RuntimeError("The source file inventory changed during the migration. Rerun while Toons is idle.")
         for table, selected in table_columns.items():
-            if table_summary(source, table, selected) != summaries[table]:
+            if table_summary(source, table, selected, scope[table]) != summaries[table]:
                 raise RuntimeError(f"The source table {table} changed during the migration. Rerun while Toons is idle.")
 
         manifest = {
@@ -265,6 +337,7 @@ def migrate(*, dry_run):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Check source data and destination access without writes.")
+    parser.add_argument("--project-id", required=True, action="append", help="A verified Toons project ID. Repeat for each project.")
     parser.add_argument("--env-file", type=Path, help="Read migration credentials from a private dotenv file.")
     parser.add_argument("--use-storage-clock", action="store_true", help="Sign uploads using Neon time when the local clock is incorrect.")
     args = parser.parse_args()
@@ -277,9 +350,9 @@ if __name__ == "__main__":
                     os.environ.setdefault(key, value)
         if args.use_storage_clock:
             with storage_signing_clock():
-                migrate(dry_run=args.dry_run)
+                migrate(dry_run=args.dry_run, project_ids=args.project_id)
         else:
-            migrate(dry_run=args.dry_run)
+            migrate(dry_run=args.dry_run, project_ids=args.project_id)
     except KeyError as exc:
         print(f"Missing migration setting: {exc.args[0]}", file=sys.stderr)
         raise SystemExit(1)

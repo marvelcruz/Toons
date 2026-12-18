@@ -49,14 +49,15 @@ Streamlit server uses a restricted Postgres role and private S3 credentials.
    untracked environment file. See the migration settings in `.env.example`.
    Use direct connections for the migration. If Supabase direct connections are
    unavailable over your network, use its session pooler.
-2. Run the read-only inventory before making any changes. Then leave the old
-   app idle while copying and switching. The script preserves IDs and asset
-   paths, checks all saved media references, and compares the copied rows and
-   object hashes. It records successful verification in the Neon database.
+2. Verify the Toons project IDs in the source workspace, then run the read-only
+   inventory before making any changes. Repeat `--project-id` for each verified
+   project. The script copies records linked to those projects and files that
+   those records reference inside the corresponding project folders. It checks
+   rows and file hashes before recording successful verification in Neon.
 
    ```sh
-   python migrate_to_neon.py --env-file .env --dry-run
-   python migrate_to_neon.py --env-file .env
+   python migrate_to_neon.py --env-file .env --dry-run --project-id <verified-id>
+   python migrate_to_neon.py --env-file .env --project-id <verified-id>
    ```
 
    Source database and storage operations are read-only. Supabase Auth users

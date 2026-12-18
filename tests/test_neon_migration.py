@@ -13,7 +13,7 @@ from streamlit.testing.v1 import AppTest
 
 import db
 from google_auth import google_admin_subject
-from migrate_to_neon import copy_object, row_query
+from migrate_to_neon import copy_object, referenced_paths, row_query, scoped_inventory, selected_scope
 from neon_store import NeonWorkspace
 
 
@@ -74,6 +74,35 @@ class NeonMigrationTests(unittest.TestCase):
         statement = row_query("ai_usage_events", ["id", "outcome"]).as_string()
         self.assertIn("id::text AS id", statement)
         self.assertTrue(statement.endswith("ORDER BY id::text"))
+
+    def test_project_scope_keeps_linked_rows_and_verified_files(self):
+        tables = {
+            "projects": {"id", "story_name", "bible_reference", "target_minutes", "script_json", "scenes_json"},
+            "project_catalog_links": {}, "project_assets": {}, "references_library": {},
+            "catalog_people": {}, "catalog_series": {},
+        }
+        source = Mock()
+        source.execute.side_effect = [
+            [{"id": "toons123"}],
+            [{"catalog_person_id": "person7", "catalog_series_id": "series1"}],
+            [{"project_id": "toons123", "storage_path": "toons123/audio.wav"}],
+            [{"project_id": "toons123", "image_path": "toons123/reference.png", "metadata_json": {}}],
+        ]
+        scope = selected_scope(source, tables, ["toons123"])
+        self.assertEqual(scope["projects"], ("id", {"toons123"}))
+        self.assertEqual(scope["catalog_people"], ("id", {"person7"}))
+        self.assertEqual(scope["project_assets"], ("project_id", {"toons123"}))
+        keys = {"toons123/audio.wav": (5, "a"), "toons123/reference.png": (4, "b"), "other/image.png": (3, "c")}
+        self.assertEqual(set(scoped_inventory(keys, referenced_paths(source, scope))),
+                         {"toons123/audio.wav", "toons123/reference.png"})
+
+    def test_file_reference_outside_the_selected_project_folder_stops_transfer(self):
+        source = Mock()
+        source.execute.return_value = [
+            {"project_id": "toons123", "image_path": "other/image.png", "metadata_json": {}},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "does not match its Toons project folder"):
+            referenced_paths(source, {"references_library": ("project_id", {"toons123"})})
 
     def test_workspace_client_forbids_unsigned_in_neon_mode(self):
         with (
