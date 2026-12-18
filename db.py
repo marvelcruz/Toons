@@ -3,12 +3,21 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.xml import DEFUSEDXML
 
 DB_PATH = Path(__file__).with_name("toonscripture.db")
+MAX_CATALOG_UPLOAD_MB = 10
+MAX_CATALOG_EXPANDED_BYTES = 32 * 1024 * 1024
+MAX_CATALOG_ZIP_ENTRIES = 512
+MAX_CATALOG_ROWS = 10_000
+MAX_CATALOG_COLUMNS = 100
 
 # Publishable credentials are intentionally safe to ship in app code.
 # RLS + Supabase Auth protect the actual data.
@@ -26,145 +35,131 @@ def using_supabase():
     return bool(SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY)
 
 
+_ADMIN_CLIENT = "_toonscripture_admin_client"
+
+
 def _cloud_client():
     from supabase import create_client
     from supabase.client import ClientOptions
 
-    # Fail quickly and predictably during transient DNS/API incidents instead
-    # of leaving the Streamlit page waiting on the SDK's long default timeout.
-    options = ClientOptions(
-        postgrest_client_timeout=12,
-        storage_client_timeout=30,
-        schema="public",
-    )
-    client = create_client(
+    return create_client(
         SUPABASE_URL,
         SUPABASE_PUBLISHABLE_KEY,
-        options=options,
+        options=ClientOptions(
+            auto_refresh_token=False,
+            postgrest_client_timeout=12,
+            storage_client_timeout=30,
+            schema="public",
+        ),
     )
 
-    access_token = os.getenv("TOONSCRIPTURE_ACCESS_TOKEN", "").strip()
-    refresh_token = os.getenv("TOONSCRIPTURE_REFRESH_TOKEN", "").strip()
 
-    if access_token and refresh_token:
-        client.auth.set_session(access_token, refresh_token)
-
-    return client
+def _require_admin(client):
+    response = client.auth.get_user()
+    user = response.user if response else None
+    if not user:
+        raise PermissionError("Sign in to open the workspace.")
+    membership = (
+        client.table("admin_users").select("user_id")
+        .eq("user_id", user.id).limit(1).execute()
+    )
+    if not membership.data:
+        raise PermissionError("This account is not approved for ToonScripture.")
+    return user
 
 
 def auth_sign_in(email, password):
+    import streamlit as st
+
     client = _cloud_client()
-    response = client.auth.sign_in_with_password(
-        {"email": email.strip(), "password": password}
-    )
-    session = response.session
-    user = response.user
-
-    if not session or not user:
-        raise RuntimeError("Sign-in did not return a valid session.")
-
-    # Confirm this account is approved for ToonScripture.
-    client.auth.set_session(session.access_token, session.refresh_token)
-    result = (
-        client.table("admin_users")
-        .select("user_id")
-        .eq("user_id", user.id)
-        .execute()
-    )
-
-    if not result.data:
-        client.auth.sign_out()
-        raise PermissionError("This account is not approved for ToonScripture.")
-
-    return {
-        "access_token": session.access_token,
-        "refresh_token": session.refresh_token,
-        "email": user.email,
-        "user_id": user.id,
-    }
-
-
-def auth_restore(access_token, refresh_token):
-    client = _cloud_client()
-    response = client.auth.set_session(access_token, refresh_token)
-    session = response.session
-
-    if not session:
-        raise RuntimeError("Could not restore your session.")
-
-    user = response.user or client.auth.get_user().user
-
-    return {
-        "access_token": session.access_token,
-        "refresh_token": session.refresh_token,
-        "email": getattr(user, "email", None),
-        "user_id": getattr(user, "id", None),
-    }
-
-
-def auth_sign_out(access_token=None, refresh_token=None):
+    client.auth.sign_in_with_password({"email": email.strip(), "password": password})
     try:
-        client = _cloud_client()
-        if access_token and refresh_token:
-            client.auth.set_session(access_token, refresh_token)
-        client.auth.sign_out()
+        user = _require_admin(client)
+    except Exception:
+        _sign_out_client(client)
+        raise
+    st.session_state[_ADMIN_CLIENT] = client
+    return user
+
+
+def auth_current_admin():
+    import streamlit as st
+
+    client = st.session_state.get(_ADMIN_CLIENT)
+    if client is None:
+        return None
+    # The SDK keeps its session in this browser session's client and refreshes
+    # it on demand. Rediscover membership on every app rerun.
+    if not client.auth.get_session():
+        raise PermissionError("Your session expired.")
+    return _require_admin(client)
+
+
+def _sign_out_client(client):
+    try:
+        client.auth.sign_out({"scope": "local"})
     except Exception:
         pass
 
 
+def auth_sign_out():
+    import streamlit as st
+
+    client = st.session_state.get(_ADMIN_CLIENT)
+    st.session_state.clear()
+    if client is not None:
+        _sign_out_client(client)
+
+
 def _client():
-    """
-    Return one Supabase client per Streamlit browser session.
+    import streamlit as st
 
-    Creating a new client and restoring auth on every database call made the
-    whole UI sluggish because Streamlit reruns the script for every click.
-    Reuse the client until the browser auth tokens actually change.
-    """
+    client = st.session_state.get(_ADMIN_CLIENT)
+    if client is None or not client.auth.get_session():
+        raise PermissionError("Sign in to open the workspace.")
+    return client
+
+
+def consume_ai_request():
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+    # Standalone Python callers use their own provider credentials.
+    if get_script_run_ctx(suppress_warning=True) is None:
+        return
     try:
-        import streamlit as st
+        allowed = _client().rpc("consume_ai_request").execute().data
+    except Exception as exc:
+        raise RuntimeError("AI request authorization is temporarily unavailable.") from exc
+    if allowed is not True:
+        raise RuntimeError("Your daily ToonScripture AI request allowance has been used.")
 
-        access_token = st.session_state.get("auth_access_token")
-        refresh_token = st.session_state.get("auth_refresh_token")
-        token_signature = (
-            str(access_token or ""),
-            str(refresh_token or ""),
-        )
 
-        cached_client = st.session_state.get("_toonscripture_supabase_client")
-        cached_signature = st.session_state.get(
-            "_toonscripture_supabase_token_signature"
-        )
+def claim_episode_preparation(project_id):
+    run_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    response = (
+        _client().table("projects").update({
+            "preparation_run_id": run_id,
+            "preparation_expires_at": (now + timedelta(minutes=30)).isoformat(),
+        })
+        .eq("id", project_id)
+        .neq("status", "archived")
+        .or_(f"preparation_expires_at.is.null,preparation_expires_at.lt.{now.isoformat()}")
+        .execute()
+    )
+    if not response.data:
+        raise RuntimeError("This episode is archived, missing, or already being prepared.")
+    return run_id
 
-        if cached_client is not None and cached_signature == token_signature:
-            return cached_client
 
-        client = _cloud_client()
-
-        if access_token and refresh_token:
-            restored = client.auth.set_session(
-                access_token,
-                refresh_token,
-            )
-
-            if restored.session:
-                st.session_state.auth_access_token = (
-                    restored.session.access_token
-                )
-                st.session_state.auth_refresh_token = (
-                    restored.session.refresh_token
-                )
-                token_signature = (
-                    str(restored.session.access_token or ""),
-                    str(restored.session.refresh_token or ""),
-                )
-
-        st.session_state["_toonscripture_supabase_client"] = client
-        st.session_state["_toonscripture_supabase_token_signature"] = (
-            token_signature
-        )
-        return client
-    except Exception:
-        return _cloud_client()
+def release_episode_preparation(project_id, run_id):
+    (
+        _client().table("projects")
+        .update({"preparation_run_id": None, "preparation_expires_at": None})
+        .eq("id", project_id)
+        .eq("preparation_run_id", run_id)
+        .execute()
+    )
 
 
 # -------------------------------------------------------------------
@@ -1550,12 +1545,16 @@ def _stable(prefix, *parts):
 
 def _sheet_rows(workbook, name):
     ws = workbook[name]
-    headers = [
-        str(cell.value or "").strip()
-        for cell in ws[1]
-    ]
+    if (ws.max_column or 0) > MAX_CATALOG_COLUMNS:
+        raise ValueError(f"{name} has more than {MAX_CATALOG_COLUMNS} columns.")
 
-    for row in ws.iter_rows(min_row=2, values_only=True):
+    # Do not trust a workbook's optional dimensions to describe its actual rows.
+    ws.reset_dimensions()
+    rows = ws.iter_rows(min_row=1, max_col=MAX_CATALOG_COLUMNS, values_only=True)
+    headers = [str(value or "").strip() for value in next(rows, ())]
+    for row_number, row in enumerate(rows, 1):
+        if row_number > MAX_CATALOG_ROWS:
+            raise ValueError(f"{name} has more than {MAX_CATALOG_ROWS:,} data rows.")
         if not any(value not in (None, "") for value in row):
             continue
         yield dict(zip(headers, row))
@@ -1896,11 +1895,32 @@ def seed_catalog_if_empty():
 
 
 def import_spreadsheet(file_bytes):
-    workbook = load_workbook(
-        BytesIO(file_bytes),
-        data_only=True,
-    )
+    if len(file_bytes) > MAX_CATALOG_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"Planning spreadsheets must be {MAX_CATALOG_UPLOAD_MB} MB or smaller.")
+    if not DEFUSEDXML:
+        raise RuntimeError("The spreadsheet parser requires defusedxml.")
 
+    try:
+        with ZipFile(BytesIO(file_bytes)) as archive:
+            entries = archive.infolist()
+            if (len(entries) > MAX_CATALOG_ZIP_ENTRIES
+                    or sum(entry.file_size for entry in entries) > MAX_CATALOG_EXPANDED_BYTES):
+                raise ValueError("The expanded planning spreadsheet is too large.")
+        with closing(load_workbook(
+            BytesIO(file_bytes), data_only=True, read_only=True, keep_links=False,
+        )) as workbook:
+            people_rows, series_rows = _read_catalog_rows(workbook)
+    except BadZipFile as exc:
+        raise ValueError("Choose a valid .xlsx workbook.") from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Could not read the planning spreadsheet.") from exc
+
+    return _save_catalog_rows(people_rows, series_rows)
+
+
+def _read_catalog_rows(workbook):
     people_rows = []
     series_rows = []
 
@@ -2131,6 +2151,10 @@ def import_spreadsheet(file_bytes):
                 }
             )
 
+    return people_rows, series_rows
+
+
+def _save_catalog_rows(people_rows, series_rows):
     if using_supabase():
         client = _client()
 
