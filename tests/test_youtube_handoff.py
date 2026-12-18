@@ -44,6 +44,7 @@ class YouTubeHandoffTests(unittest.TestCase):
             self.assertEqual(archive.read("narration.wav"), audio.getvalue())
             self.assertTrue(archive.read("review-cover.png").startswith(b"\x89PNG"))
             self.assertIn(b"narration runs 0:01 for a 1:00 target", archive.read("README.md"))
+            self.assertIn(b"-t 1.00 -shortest", archive.read("README.md"))
             self.assertIn(b"Example video", archive.read("youtube-metadata.txt"))
 
     def test_text_only_bundle_and_invalid_audio(self):

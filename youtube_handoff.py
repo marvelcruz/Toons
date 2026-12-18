@@ -21,8 +21,8 @@ from runtime_contract import (
 MAX_NARRATION_BYTES = 50 * 1024 * 1024
 FFMPEG_REVIEW = (
     "ffmpeg -n -loop 1 -framerate 24 -i review-cover.png -i narration.wav "
-    "-c:v libx264 -tune stillimage -pix_fmt yuv420p -c:a aac -b:a 128k "
-    "-movflags +faststart -shortest narration-review.mp4"
+    "-c:v libx264 -preset veryfast -tune stillimage -pix_fmt yuv420p -c:a aac -b:a 128k "
+    "-movflags +faststart -t {duration:.2f} -shortest narration-review.mp4"
 )
 
 
@@ -140,7 +140,7 @@ def build_youtube_handoff(bundle, project_json, production_text, narration_metad
         instructions += [
             "## Render a local narration review with FFmpeg", "",
             "Run this command from the extracted folder. It uses the saved narration and a title card.",
-            "", "```sh", FFMPEG_REVIEW, "```", "",
+            "", "```sh", FFMPEG_REVIEW.format(duration=measured), "```", "",
         ]
     instructions += [
         "## YouTube handoff", "",
