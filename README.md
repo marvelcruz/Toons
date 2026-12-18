@@ -20,6 +20,19 @@ assets** to create the Visual Bible, narration, Flow scene prompts, and YouTube 
 Each run picks up from saved stages. The Export page is the handoff for rendering and uploading
 the finished video.
 
+### Free YouTube workflow
+
+Open an episode, then select **YouTube Package → Open free YouTube workflow** or open
+**Export** directly. Select **Build YouTube review bundle** to package the saved script,
+scene prompts, YouTube metadata, and optional narration into a ZIP. The workflow checks the
+script and narration against the episode's target runtime and checks that the narration
+belongs to the current script. It reads saved work without using AI or video-generation credits.
+
+When the WAV is included, extract the ZIP and run the FFmpeg command in its README to
+create a local narration review MP4 with a title card. Assemble the finished video with
+your clips and verified narration, then use **Open YouTube Studio** to upload it as Private
+for review.
+
 The Visual Bible supports:
 
 - major recurring characters

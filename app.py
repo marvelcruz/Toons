@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from html import escape
 import streamlit as st
 
@@ -28,6 +29,7 @@ from db import (
     get_reference_asset,
     list_reference_assets,
     list_project_assets,
+    download_project_asset,
     signed_asset_url,
     save_episode_metrics,
     list_episode_metrics,
@@ -75,6 +77,7 @@ from runtime_contract import (
     audio_duration_seconds, script_runtime_report, audio_runtime_report, runtime_label,
     script_fingerprint,
 )
+from youtube_handoff import MAX_NARRATION_BYTES, build_youtube_handoff, check_handoff
 
 st.set_page_config(
     page_title="ToonScripture OS",
@@ -864,6 +867,70 @@ def go_to_story_step(value):
 
 def go_to_main_section(value):
     st.session_state["main_section"] = value
+
+
+def render_youtube_handoff(project, bundle, project_json, production_text):
+    project_id = project["id"]
+    recordings = list_project_assets(project_id, "narration_audio")
+    recording = recordings[0] if recordings else {}
+    storage_path = recording.get("storage_path") or ""
+    metadata = load_json(recording, "metadata_json", {})
+    report = check_handoff(bundle, metadata)
+
+    st.subheader("Free YouTube workflow")
+    st.write("Package the saved script, scene prompts, narration, and YouTube metadata for local editing.")
+    st.caption(f"{report['scene_count']} saved scene prompts")
+    if report["issues"]:
+        st.warning("Before final editing")
+        for issue in report["issues"]:
+            st.write(f"• {issue}")
+    else:
+        st.success("The saved script, narration, scene plan, and YouTube metadata passed the handoff checks.")
+
+    include_audio = st.checkbox(
+        "Include saved WAV and a cover for offline review",
+        value=bool(storage_path),
+        disabled=not storage_path,
+        key=f"handoff_audio_{project_id}",
+    )
+    snapshot = (
+        project_id, sha256(project_json).hexdigest(), sha256(production_text).hexdigest(),
+        storage_path, recording.get("id"), include_audio,
+    )
+    saved = st.session_state.get("youtube_handoff")
+    if saved and saved[0] != snapshot:
+        st.session_state.pop("youtube_handoff")
+        saved = None
+    if st.button("Build YouTube review bundle", key=f"handoff_build_{project_id}"):
+        saved = None
+        st.session_state.pop("youtube_handoff", None)
+        try:
+            with st.spinner("Building from saved files…"):
+                narration = None
+                if include_audio and storage_path:
+                    if recording.get("project_id") != project_id or storage_path.partition("/")[0] != project_id:
+                        raise ValueError("The recording path does not match this episode.")
+                    narration = download_project_asset(storage_path, max_bytes=MAX_NARRATION_BYTES)
+                archive = build_youtube_handoff(
+                    bundle, project_json, production_text, metadata, narration=narration,
+                )
+        except Exception:
+            st.error("The bundle could not be built. Retry or clear the WAV option to export the text files.")
+        else:
+            saved = (snapshot, archive)
+            st.session_state["youtube_handoff"] = saved
+    if saved:
+        st.download_button(
+            "Download YouTube review bundle",
+            data=saved[1],
+            file_name=f"toonscripture-{project_id}-youtube-review.zip",
+            mime="application/zip",
+            on_click="ignore",
+            key=f"handoff_download_{project_id}",
+        )
+
+    st.caption("After editing the final video, upload it as Private in YouTube Studio for review.")
+    st.link_button("Open YouTube Studio", "https://studio.youtube.com/")
 
 
 def render_project_card(project):
@@ -4044,7 +4111,7 @@ with page_root.container():
             if package:
                 st.divider()
                 st.button(
-                    "Next → Export",
+                    "Open free YouTube workflow",
                     type="primary",
                     use_container_width=True,
                     key="next_to_export",
@@ -4150,6 +4217,9 @@ with page_root.container():
                     ]
 
             production_text = "\n".join(lines).encode("utf-8")
+
+            render_youtube_handoff(project, bundle, json_bytes, production_text)
+            st.divider()
 
             st.download_button(
                 "Download production text for editing",
