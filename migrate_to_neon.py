@@ -148,7 +148,7 @@ def migrate(*, dry_run):
         raise RuntimeError("The source and destination must use separate storage endpoints.")
 
     with (
-        pg_connect(source_dsn, certificate=os.getenv("TOONS_SOURCE_DATABASE_CA_FILE") or "system") as source,
+        pg_connect(source_dsn, certificate=os.getenv("TOONS_SOURCE_DATABASE_CA_FILE")) as source,
         pg_connect(destination_dsn) as destination,
     ):
         source.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

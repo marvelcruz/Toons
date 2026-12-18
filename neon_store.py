@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from uuid import UUID
 
+import certifi
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -19,9 +20,9 @@ APP_TABLES = (
 )
 
 
-def pg_connect(dsn, *, certificate="system"):
+def pg_connect(dsn, *, certificate=None):
     return psycopg.connect(
-        dsn, sslmode="verify-full", sslrootcert=certificate, connect_timeout=12,
+        dsn, sslmode="verify-full", sslrootcert=certificate or certifi.where(), connect_timeout=12,
         row_factory=dict_row,
     )
 
