@@ -248,9 +248,11 @@ class ObjectStorage:
             Bucket=self.bucket, Key=path, Body=file, ContentType=file_options["content-type"],
         )
 
-    def download(self, path):
+    def download(self, path, *, max_bytes=None):
         body = self.client.get_object(Bucket=self.bucket, Key=path)["Body"]
         try:
+            if max_bytes is not None:
+                return body.read(max_bytes + 1)
             return body.read()
         finally:
             body.close()

@@ -972,16 +972,14 @@ def list_project_assets(project_id, asset_type=None):
     return result.data or []
 
 
-def download_project_asset(storage_path):
+def download_project_asset(storage_path, *, max_bytes=None):
     """Read a private cloud asset by its stored path on the server."""
     if not using_cloud_database() or not storage_path:
         raise RuntimeError("Cloud asset storage is not available.")
-    return (
-        _client()
-        .storage
-        .from_("toonscripture-assets")
-        .download(storage_path)
-    )
+    storage = _client().storage.from_("toonscripture-assets")
+    if using_neon() and max_bytes is not None:
+        return storage.download(storage_path, max_bytes=max_bytes)
+    return storage.download(storage_path)
 
 
 def signed_asset_url(storage_path, expires_in=3600):
