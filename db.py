@@ -35,6 +35,14 @@ def using_supabase():
     return bool(SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY)
 
 
+def using_neon():
+    return os.getenv("TOONS_BACKEND") == "neon"
+
+
+def using_cloud_database():
+    return using_neon() or using_supabase()
+
+
 _ADMIN_CLIENT = "_toonscripture_admin_client"
 
 
@@ -114,6 +122,14 @@ def auth_sign_out():
 def _client():
     import streamlit as st
 
+    if using_neon():
+        from google_auth import google_admin_subject
+        from neon_store import NeonWorkspace
+
+        if not google_admin_subject(st.user):
+            raise PermissionError("Approved Google sign-in is required.")
+        return NeonWorkspace()
+
     client = st.session_state.get(_ADMIN_CLIENT)
     if client is None or not client.auth.get_session():
         raise PermissionError("Sign in to open the workspace.")
@@ -127,7 +143,15 @@ def consume_ai_request():
     if get_script_run_ctx(suppress_warning=True) is None:
         return
     try:
-        allowed = _client().rpc("consume_ai_request").execute().data
+        client = _client()
+        if using_neon():
+            import streamlit as st
+            from google_auth import google_admin_subject
+
+            subject = google_admin_subject(st.user)
+            allowed = bool(subject and client.consume_ai_request(subject))
+        else:
+            allowed = client.rpc("consume_ai_request").execute().data
     except Exception as exc:
         raise RuntimeError("AI request authorization is temporarily unavailable.") from exc
     if allowed is not True:
@@ -137,10 +161,15 @@ def consume_ai_request():
 def claim_episode_preparation(project_id):
     run_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=30)
+    if using_neon():
+        if _client().claim_episode(project_id, run_id, expires_at, now):
+            return run_id
+        raise RuntimeError("This episode is archived, missing, or already being prepared.")
     response = (
         _client().table("projects").update({
             "preparation_run_id": run_id,
-            "preparation_expires_at": (now + timedelta(minutes=30)).isoformat(),
+            "preparation_expires_at": expires_at.isoformat(),
         })
         .eq("id", project_id)
         .neq("status", "archived")
@@ -280,6 +309,10 @@ def _local_init_db():
 
 
 def init_db():
+    if using_neon():
+        if not _client().migration_ready():
+            raise RuntimeError("The Neon data import has not been verified.")
+        return
     if using_supabase():
         return
     _local_init_db()
@@ -294,7 +327,7 @@ def _local_row(row):
 # -------------------------------------------------------------------
 
 def list_projects():
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("projects")
@@ -319,7 +352,7 @@ def get_project(project_id):
     if not project_id:
         return None
 
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("projects")
@@ -341,7 +374,7 @@ def get_project(project_id):
 
 def set_project_status(project_id, status):
     """Set an episode-level workspace status such as archived or idea."""
-    if using_supabase():
+    if using_cloud_database():
         (
             _client()
             .table("projects")
@@ -400,7 +433,7 @@ def create_project(
         "status": "idea",
     }
 
-    if using_supabase():
+    if using_cloud_database():
         _client().table("projects").insert(payload).execute()
         return project_id
 
@@ -440,7 +473,7 @@ def save_json(project_id, field, value, status=None):
     if field not in allowed:
         raise ValueError(field)
 
-    if using_supabase():
+    if using_cloud_database():
         payload = {
             field: value,
         }
@@ -485,7 +518,7 @@ def load_private_style_corpus():
 
     Supabase RLS restricts full transcript access to authorized admins.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         return None
     try:
         response = (
@@ -504,7 +537,7 @@ def load_private_style_corpus():
 
 def save_private_style_corpus(file_name, source_text):
     """Store user-supplied reference material privately, never in public GitHub."""
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Private reference storage requires the connected database.")
     source_text = str(source_text or "")
     if not source_text.strip() or len(source_text) > 3_000_000:
@@ -554,7 +587,7 @@ def save_episode_metrics(
     subscribers_gained=None,
     notes=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     payload = {
@@ -578,7 +611,7 @@ def save_episode_metrics(
 
 
 def list_episode_metrics(project_id):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     result = (
@@ -599,7 +632,7 @@ def channel_performance_learning(limit=100):
     This is deterministic and uses no AI credits. It deliberately becomes
     more confident only as more distinct episodes collect performance data.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         return {
             "episode_count": 0,
             "confidence": "no_data",
@@ -784,7 +817,7 @@ def record_ai_usage(
     outcome,
     http_status=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     payload = {
@@ -804,7 +837,7 @@ def record_ai_usage(
 
 
 def ai_usage_today():
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     from datetime import datetime, timezone
@@ -875,7 +908,7 @@ def save_project_asset(
     content_type="application/octet-stream",
     metadata=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Cloud storage is required for project assets.")
 
     client = _client()
@@ -922,7 +955,7 @@ def save_project_asset(
 
 
 def list_project_assets(project_id, asset_type=None):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     query = (
@@ -941,7 +974,7 @@ def list_project_assets(project_id, asset_type=None):
 
 def download_project_asset(storage_path):
     """Read a private cloud asset by its stored path on the server."""
-    if not using_supabase() or not storage_path:
+    if not using_cloud_database() or not storage_path:
         raise RuntimeError("Cloud asset storage is not available.")
     return (
         _client()
@@ -952,7 +985,7 @@ def download_project_asset(storage_path):
 
 
 def signed_asset_url(storage_path, expires_in=3600):
-    if not using_supabase() or not storage_path:
+    if not using_cloud_database() or not storage_path:
         return None
 
     signed = (
@@ -996,7 +1029,7 @@ def save_reference_asset(
     identity_lock=None,
     negative_lock=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Reference uploads require the cloud database.")
 
     client = _client()
@@ -1063,7 +1096,7 @@ def add_reference_image(
     Add another approved image to an existing Visual Bible subject without
     replacing its primary reference. If no primary exists yet, this becomes it.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Reference uploads require the cloud database.")
 
     client = _client()
@@ -1171,7 +1204,7 @@ def reference_image_paths(reference):
 
 
 def get_reference_asset(project_id, reference_type, name):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     result = (
@@ -1212,7 +1245,7 @@ def get_reference_asset(project_id, reference_type, name):
 
 
 def list_reference_assets(project_id):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     result = (
@@ -1231,7 +1264,7 @@ def list_reference_assets(project_id):
 # -------------------------------------------------------------------
 
 def catalog_summary():
-    if using_supabase():
+    if using_cloud_database():
         people = (
             _client()
             .table("catalog_people")
@@ -1292,10 +1325,12 @@ def list_catalog_people(
     playlist="",
     limit=500,
 ):
-    if using_supabase():
+    if using_cloud_database():
         query = _client().table("catalog_people").select("*")
 
-        if search:
+        if search and using_neon():
+            query = query.search_text(("name", "story_role", "bible_references"), search)
+        elif search:
             safe = search.replace("%", "")
             query = query.or_(
                 f"name.ilike.%{safe}%,"
@@ -1380,7 +1415,7 @@ def list_catalog_people(
 
 
 def list_series():
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("catalog_series")
@@ -1405,7 +1440,7 @@ def list_series():
 
 
 def get_catalog_person(person_id):
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("catalog_people")
@@ -1430,7 +1465,7 @@ def set_catalog_production_status(person_id, status):
     if status not in allowed:
         raise ValueError("Invalid production status.")
 
-    if using_supabase():
+    if using_cloud_database():
         payload = {
             "production_status": status,
             "completed_at": None,
@@ -1500,7 +1535,7 @@ def link_project(
         "episode_title": episode_title,
     }
 
-    if using_supabase():
+    if using_cloud_database():
         (
             _client()
             .table("project_catalog_links")
@@ -1843,7 +1878,7 @@ def seed_catalog_if_empty():
             }
         )
 
-    if using_supabase():
+    if using_cloud_database():
         client = _client()
         chunk_size = 100
 
@@ -2155,7 +2190,7 @@ def _read_catalog_rows(workbook):
 
 
 def _save_catalog_rows(people_rows, series_rows):
-    if using_supabase():
+    if using_cloud_database():
         client = _client()
 
         chunk_size = 100

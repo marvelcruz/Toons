@@ -26,7 +26,7 @@ def _episode_count(value):
 
 
 def ensure_local_story_schema():
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         return
 
     con = storage._local_connect()
@@ -104,7 +104,7 @@ def ensure_local_story_schema():
 
 
 def catalog_structure_summary():
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         client = storage._client()
         stories = client.table("catalog_stories").select("id,episode_count,ai_structure_status").execute().data or []
         linked = client.table("catalog_story_people").select("catalog_person_id").execute().data or []
@@ -138,9 +138,11 @@ def catalog_structure_summary():
 
 
 def list_catalog_stories(search="", limit=500):
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         query = storage._client().table("catalog_stories").select("*")
-        if search:
+        if search and storage.using_neon():
+            query = query.search_text(("story_title", "bible_references", "story_summary"), search)
+        elif search:
             safe = search.replace("%", "")
             query = query.or_(
                 f"story_title.ilike.%{safe}%,"
@@ -182,7 +184,7 @@ def list_catalog_stories(search="", limit=500):
 def get_catalog_story(story_id):
     if not story_id:
         return None
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         result = (
             storage._client()
             .table("catalog_stories")
@@ -206,7 +208,7 @@ def get_catalog_story(story_id):
 def get_story_for_person(person_id):
     if not person_id:
         return None
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         links = (
             storage._client()
             .table("catalog_story_people")
@@ -232,7 +234,7 @@ def get_story_for_person(person_id):
 def list_story_episodes(story_id):
     if not story_id:
         return []
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         rows = (
             storage._client()
             .table("catalog_episodes")
@@ -261,7 +263,7 @@ def list_story_episodes(story_id):
 def list_unstructured_people(limit=50):
     people = storage.list_catalog_people(limit=5000)
 
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         links = (
             storage._client()
             .table("catalog_story_people")
@@ -286,7 +288,7 @@ def list_unstructured_people(limit=50):
 
 
 def _existing_story_by_key(story_key):
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         result = (
             storage._client()
             .table("catalog_stories")
@@ -399,7 +401,7 @@ def save_story_structure(primary_person, decision):
         if person_id in valid_ids and person_id not in related_ids:
             related_ids.append(person_id)
 
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         client = storage._client()
         client.table("catalog_stories").upsert(
             story_payload,
@@ -546,7 +548,7 @@ def set_story_human_override(story_id, enabled=True):
     value = bool(enabled)
     status = "human_override" if value else "analyzed"
 
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         (
             storage._client()
             .table("catalog_stories")
@@ -580,7 +582,7 @@ def link_project_to_episode(project_id, story_id=None, episode_id=None):
     if not project_id:
         return
 
-    if storage.using_supabase():
+    if storage.using_cloud_database():
         payload = {
             "catalog_story_id": story_id,
             "catalog_episode_id": episode_id,

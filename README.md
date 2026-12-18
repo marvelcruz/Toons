@@ -35,7 +35,65 @@ Scene production follows a strict continuity structure:
 
 with physical/spatial constraints and negative constraints.
 
-## Supabase and admin access
+## Moving Toons to Neon Free
+
+Keep the existing Render web service on Free. Use a dedicated **Neon Free** project
+with an empty Postgres database and a private Object Storage bucket named
+`toonscripture-assets`. Keep the Neon Data API disabled for this database. The
+Streamlit server uses a restricted Postgres role and private S3 credentials.
+
+### Copy and verify the workspace
+
+1. Put the source Supabase Postgres connection string and S3 credentials and the
+   destination Neon owner connection string and S3 credentials in a private,
+   untracked environment file. See the migration settings in `.env.example`.
+   Use direct connections for the migration. If Supabase direct connections are
+   unavailable over your network, use its session pooler.
+2. Run the read-only inventory before making any changes. Then leave the old
+   app idle while copying and switching. The script preserves IDs and asset
+   paths, checks all saved media references, and compares the copied rows and
+   object hashes. It records successful verification in the Neon database.
+
+   ```sh
+   python migrate_to_neon.py --env-file .env --dry-run
+   python migrate_to_neon.py --env-file .env
+   ```
+
+   Source database and storage operations are read-only. Supabase Auth users
+   and passwords are left behind because workspace access uses Google sign-in.
+   A failed transfer can be retried against the same empty Neon database and
+   already-copied identical files.
+3. Create a PostgreSQL login role named `toons_app` with a strong password and
+   no inherited roles or elevated privileges. Run `neon_permissions.sql` as
+   the database owner. Use the application's pooled connection string as
+   `TOONS_NEON_DATABASE_URL` on Render. Keep the source and migration-owner
+   credentials out of Render's runtime configuration.
+
+### Google sign-in and cutover
+
+1. In Google Auth Platform, create a **Web application** OAuth client with
+   `https://toonscripture.onrender.com/oauth2callback` as an authorized redirect
+   URI, using the live URL or the equivalent callback for a staging host.
+2. Add a Render secret file named `toons-google.toml` with the client settings
+   and a randomly generated cookie secret. Use `.streamlit/secrets.toml` for
+   local testing.
+
+   ```toml
+   [auth]
+   redirect_uri = "https://toonscripture.onrender.com/oauth2callback"
+   cookie_secret = "<random secret>"
+   client_id = "<Google web OAuth client ID>"
+   client_secret = "<Google web OAuth client secret>"
+   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+   ```
+
+3. Set `TOONS_GOOGLE_ADMIN_EMAIL` to the authorized account and the runtime Neon
+   variables from `.env.example` in Render. Use bucket-scoped S3 permissions.
+   Set `TOONS_BACKEND=neon` when deploying the verified copy. Before creating
+   new work, sign in and check a saved episode, narration, and a reference image.
+   Keep the source Supabase project available for rollback during verification.
+
+## Supabase and admin access for the legacy deployment
 
 The Streamlit workspace requires an approved Supabase account. Configure `SUPABASE_URL` and
 `SUPABASE_PUBLISHABLE_KEY` for the target project. The app has defaults for the original

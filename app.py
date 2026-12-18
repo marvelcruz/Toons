@@ -34,6 +34,8 @@ from db import (
     save_private_style_corpus,
     channel_performance_learning,
     ai_usage_today,
+    using_cloud_database,
+    using_neon,
     using_supabase,
 )
 from story_catalog import (
@@ -80,40 +82,57 @@ st.set_page_config(
     layout="wide",
 )
 
-if not using_supabase():
-    st.error("Configure Supabase Auth before opening the workspace.")
-    st.stop()
+if using_neon():
+    from google_auth import google_admin_subject
 
-try:
-    admin = auth_current_admin()
-except PermissionError:
-    auth_sign_out()
-    admin = None
-except Exception:
-    st.error("The sign-in service is temporarily unavailable. Refresh to retry.")
-    if st.button("Clear session and sign in again", key="admin_reset_session"):
+    if not google_admin_subject(st.user):
+        st.title("Sign in to ToonScripture")
+        if getattr(st.user, "is_logged_in", False):
+            st.info("Use the approved Google account to open this workspace.")
+            if st.button("Sign out of this session"):
+                st.session_state.clear()
+                st.logout()
+        elif st.button("Sign in with Google"):
+            st.login()
+        st.stop()
+    if st.sidebar.button("Sign out", key="admin_sign_out"):
+        st.session_state.clear()
+        st.logout()
+else:
+    if not using_supabase():
+        st.error("Configure Supabase Auth before opening the workspace.")
+        st.stop()
+
+    try:
+        admin = auth_current_admin()
+    except PermissionError:
+        auth_sign_out()
+        admin = None
+    except Exception:
+        st.error("The sign-in service is temporarily unavailable. Refresh to retry.")
+        if st.button("Clear session and sign in again", key="admin_reset_session"):
+            auth_sign_out()
+            st.rerun()
+        st.stop()
+
+    if admin is None:
+        st.title("Sign in to ToonScripture")
+        with st.form("admin_sign_in", clear_on_submit=True):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+        if submitted and email.strip() and password:
+            try:
+                auth_sign_in(email, password)
+            except Exception:
+                st.error("Sign-in failed. Check your credentials and workspace access.")
+            else:
+                st.rerun()
+        st.stop()
+
+    if st.sidebar.button("Sign out", key="admin_sign_out"):
         auth_sign_out()
         st.rerun()
-    st.stop()
-
-if admin is None:
-    st.title("Sign in to ToonScripture")
-    with st.form("admin_sign_in", clear_on_submit=True):
-        email = st.text_input("Email")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in")
-    if submitted and email.strip() and password:
-        try:
-            auth_sign_in(email, password)
-        except Exception:
-            st.error("Sign-in failed. Check your credentials and workspace access.")
-        else:
-            st.rerun()
-    st.stop()
-
-if st.sidebar.button("Sign out", key="admin_sign_out"):
-    auth_sign_out()
-    st.rerun()
 
 # ToonScripture Studio OS — presentation styles only.
 # All story, AI, persistence and production logic remains unchanged.
@@ -695,7 +714,14 @@ PIPELINE_SECTIONS = [
 if "main_section" not in st.session_state:
     st.session_state.main_section = "🏠 Home"
 
-init_db()
+try:
+    if not using_neon() or not st.session_state.get("_neon_workspace_ready"):
+        init_db()
+        if using_neon():
+            st.session_state["_neon_workspace_ready"] = True
+except Exception:
+    st.error("The workspace database is unavailable or its migration is still being verified.")
+    st.stop()
 st.session_state["_toonscripture_db_degraded"] = False
 
 
@@ -703,7 +729,7 @@ st.session_state["_toonscripture_db_degraded"] = False
 # CLOUD WORKSPACE
 # =========================================================
 
-if using_supabase() and not st.session_state.get("_catalog_seed_checked"):
+if using_cloud_database() and not st.session_state.get("_catalog_seed_checked"):
     try:
         seed_catalog_if_empty()
         st.session_state["_catalog_seed_checked"] = True

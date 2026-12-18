@@ -37,3 +37,11 @@ jobs:
           cat tests/supabase_fixture.sql supabase_schema.sql \
             supabase/migrations/20261218000000_workspace_security.sql \
             tests/supabase_permissions.sql | sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1
+
+      - name: Test Neon application role in PostgreSQL
+        run: |
+          sudo -u postgres createdb toons_neon_ci
+          sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 -d toons_neon_ci +            -c "CREATE ROLE toons_app LOGIN PASSWORD 'toons_ci_fixture'"
+          cat neon_schema.sql neon_permissions.sql |
+            sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 -d toons_neon_ci
+          TOONS_TEST_NEON_DSN=postgresql://toons_app:toons_ci_fixture@127.0.0.1/toons_neon_ci +            python -m unittest discover -s tests -p test_neon_migration.py -v
