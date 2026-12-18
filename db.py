@@ -3,12 +3,21 @@ import json
 import os
 import sqlite3
 import uuid
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.xml import DEFUSEDXML
 
 DB_PATH = Path(__file__).with_name("toonscripture.db")
+MAX_CATALOG_UPLOAD_MB = 10
+MAX_CATALOG_EXPANDED_BYTES = 32 * 1024 * 1024
+MAX_CATALOG_ZIP_ENTRIES = 512
+MAX_CATALOG_ROWS = 10_000
+MAX_CATALOG_COLUMNS = 100
 
 # Publishable credentials are intentionally safe to ship in app code.
 # RLS + Supabase Auth protect the actual data.
@@ -26,145 +35,160 @@ def using_supabase():
     return bool(SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY)
 
 
+def using_neon():
+    return os.getenv("TOONS_BACKEND") == "neon"
+
+
+def using_cloud_database():
+    return using_neon() or using_supabase()
+
+
+_ADMIN_CLIENT = "_toonscripture_admin_client"
+
+
 def _cloud_client():
     from supabase import create_client
     from supabase.client import ClientOptions
 
-    # Fail quickly and predictably during transient DNS/API incidents instead
-    # of leaving the Streamlit page waiting on the SDK's long default timeout.
-    options = ClientOptions(
-        postgrest_client_timeout=12,
-        storage_client_timeout=30,
-        schema="public",
-    )
-    client = create_client(
+    return create_client(
         SUPABASE_URL,
         SUPABASE_PUBLISHABLE_KEY,
-        options=options,
+        options=ClientOptions(
+            auto_refresh_token=False,
+            postgrest_client_timeout=12,
+            storage_client_timeout=30,
+            schema="public",
+        ),
     )
 
-    access_token = os.getenv("TOONSCRIPTURE_ACCESS_TOKEN", "").strip()
-    refresh_token = os.getenv("TOONSCRIPTURE_REFRESH_TOKEN", "").strip()
 
-    if access_token and refresh_token:
-        client.auth.set_session(access_token, refresh_token)
-
-    return client
+def _require_admin(client):
+    response = client.auth.get_user()
+    user = response.user if response else None
+    if not user:
+        raise PermissionError("Sign in to open the workspace.")
+    membership = (
+        client.table("admin_users").select("user_id")
+        .eq("user_id", user.id).limit(1).execute()
+    )
+    if not membership.data:
+        raise PermissionError("This account is not approved for ToonScripture.")
+    return user
 
 
 def auth_sign_in(email, password):
+    import streamlit as st
+
     client = _cloud_client()
-    response = client.auth.sign_in_with_password(
-        {"email": email.strip(), "password": password}
-    )
-    session = response.session
-    user = response.user
-
-    if not session or not user:
-        raise RuntimeError("Sign-in did not return a valid session.")
-
-    # Confirm this account is approved for ToonScripture.
-    client.auth.set_session(session.access_token, session.refresh_token)
-    result = (
-        client.table("admin_users")
-        .select("user_id")
-        .eq("user_id", user.id)
-        .execute()
-    )
-
-    if not result.data:
-        client.auth.sign_out()
-        raise PermissionError("This account is not approved for ToonScripture.")
-
-    return {
-        "access_token": session.access_token,
-        "refresh_token": session.refresh_token,
-        "email": user.email,
-        "user_id": user.id,
-    }
-
-
-def auth_restore(access_token, refresh_token):
-    client = _cloud_client()
-    response = client.auth.set_session(access_token, refresh_token)
-    session = response.session
-
-    if not session:
-        raise RuntimeError("Could not restore your session.")
-
-    user = response.user or client.auth.get_user().user
-
-    return {
-        "access_token": session.access_token,
-        "refresh_token": session.refresh_token,
-        "email": getattr(user, "email", None),
-        "user_id": getattr(user, "id", None),
-    }
-
-
-def auth_sign_out(access_token=None, refresh_token=None):
+    client.auth.sign_in_with_password({"email": email.strip(), "password": password})
     try:
-        client = _cloud_client()
-        if access_token and refresh_token:
-            client.auth.set_session(access_token, refresh_token)
-        client.auth.sign_out()
+        user = _require_admin(client)
+    except Exception:
+        _sign_out_client(client)
+        raise
+    st.session_state[_ADMIN_CLIENT] = client
+    return user
+
+
+def auth_current_admin():
+    import streamlit as st
+
+    client = st.session_state.get(_ADMIN_CLIENT)
+    if client is None:
+        return None
+    # The SDK keeps its session in this browser session's client and refreshes
+    # it on demand. Rediscover membership on every app rerun.
+    if not client.auth.get_session():
+        raise PermissionError("Your session expired.")
+    return _require_admin(client)
+
+
+def _sign_out_client(client):
+    try:
+        client.auth.sign_out({"scope": "local"})
     except Exception:
         pass
 
 
+def auth_sign_out():
+    import streamlit as st
+
+    client = st.session_state.get(_ADMIN_CLIENT)
+    st.session_state.clear()
+    if client is not None:
+        _sign_out_client(client)
+
+
 def _client():
-    """
-    Return one Supabase client per Streamlit browser session.
+    import streamlit as st
 
-    Creating a new client and restoring auth on every database call made the
-    whole UI sluggish because Streamlit reruns the script for every click.
-    Reuse the client until the browser auth tokens actually change.
-    """
+    if using_neon():
+        from google_auth import google_admin_subject
+        from neon_store import NeonWorkspace
+
+        if not google_admin_subject(st.user):
+            raise PermissionError("Approved Google sign-in is required.")
+        return NeonWorkspace()
+
+    client = st.session_state.get(_ADMIN_CLIENT)
+    if client is None or not client.auth.get_session():
+        raise PermissionError("Sign in to open the workspace.")
+    return client
+
+
+def consume_ai_request():
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+    # Standalone Python callers use their own provider credentials.
+    if get_script_run_ctx(suppress_warning=True) is None:
+        return
     try:
-        import streamlit as st
+        client = _client()
+        if using_neon():
+            import streamlit as st
+            from google_auth import google_admin_subject
 
-        access_token = st.session_state.get("auth_access_token")
-        refresh_token = st.session_state.get("auth_refresh_token")
-        token_signature = (
-            str(access_token or ""),
-            str(refresh_token or ""),
-        )
+            subject = google_admin_subject(st.user)
+            allowed = bool(subject and client.consume_ai_request(subject))
+        else:
+            allowed = client.rpc("consume_ai_request").execute().data
+    except Exception as exc:
+        raise RuntimeError("AI request authorization is temporarily unavailable.") from exc
+    if allowed is not True:
+        raise RuntimeError("Your daily ToonScripture AI request allowance has been used.")
 
-        cached_client = st.session_state.get("_toonscripture_supabase_client")
-        cached_signature = st.session_state.get(
-            "_toonscripture_supabase_token_signature"
-        )
 
-        if cached_client is not None and cached_signature == token_signature:
-            return cached_client
+def claim_episode_preparation(project_id):
+    run_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=30)
+    if using_neon():
+        if _client().claim_episode(project_id, run_id, expires_at, now):
+            return run_id
+        raise RuntimeError("This episode is archived, missing, or already being prepared.")
+    response = (
+        _client().table("projects").update({
+            "preparation_run_id": run_id,
+            "preparation_expires_at": expires_at.isoformat(),
+        })
+        .eq("id", project_id)
+        .neq("status", "archived")
+        .or_(f"preparation_expires_at.is.null,preparation_expires_at.lt.{now.isoformat()}")
+        .execute()
+    )
+    if not response.data:
+        raise RuntimeError("This episode is archived, missing, or already being prepared.")
+    return run_id
 
-        client = _cloud_client()
 
-        if access_token and refresh_token:
-            restored = client.auth.set_session(
-                access_token,
-                refresh_token,
-            )
-
-            if restored.session:
-                st.session_state.auth_access_token = (
-                    restored.session.access_token
-                )
-                st.session_state.auth_refresh_token = (
-                    restored.session.refresh_token
-                )
-                token_signature = (
-                    str(restored.session.access_token or ""),
-                    str(restored.session.refresh_token or ""),
-                )
-
-        st.session_state["_toonscripture_supabase_client"] = client
-        st.session_state["_toonscripture_supabase_token_signature"] = (
-            token_signature
-        )
-        return client
-    except Exception:
-        return _cloud_client()
+def release_episode_preparation(project_id, run_id):
+    (
+        _client().table("projects")
+        .update({"preparation_run_id": None, "preparation_expires_at": None})
+        .eq("id", project_id)
+        .eq("preparation_run_id", run_id)
+        .execute()
+    )
 
 
 # -------------------------------------------------------------------
@@ -285,6 +309,10 @@ def _local_init_db():
 
 
 def init_db():
+    if using_neon():
+        if not _client().migration_ready():
+            raise RuntimeError("The Neon data import has not been verified.")
+        return
     if using_supabase():
         return
     _local_init_db()
@@ -299,7 +327,7 @@ def _local_row(row):
 # -------------------------------------------------------------------
 
 def list_projects():
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("projects")
@@ -324,7 +352,7 @@ def get_project(project_id):
     if not project_id:
         return None
 
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("projects")
@@ -346,7 +374,7 @@ def get_project(project_id):
 
 def set_project_status(project_id, status):
     """Set an episode-level workspace status such as archived or idea."""
-    if using_supabase():
+    if using_cloud_database():
         (
             _client()
             .table("projects")
@@ -405,7 +433,7 @@ def create_project(
         "status": "idea",
     }
 
-    if using_supabase():
+    if using_cloud_database():
         _client().table("projects").insert(payload).execute()
         return project_id
 
@@ -445,7 +473,7 @@ def save_json(project_id, field, value, status=None):
     if field not in allowed:
         raise ValueError(field)
 
-    if using_supabase():
+    if using_cloud_database():
         payload = {
             field: value,
         }
@@ -490,7 +518,7 @@ def load_private_style_corpus():
 
     Supabase RLS restricts full transcript access to authorized admins.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         return None
     try:
         response = (
@@ -509,7 +537,7 @@ def load_private_style_corpus():
 
 def save_private_style_corpus(file_name, source_text):
     """Store user-supplied reference material privately, never in public GitHub."""
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Private reference storage requires the connected database.")
     source_text = str(source_text or "")
     if not source_text.strip() or len(source_text) > 3_000_000:
@@ -559,7 +587,7 @@ def save_episode_metrics(
     subscribers_gained=None,
     notes=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     payload = {
@@ -583,7 +611,7 @@ def save_episode_metrics(
 
 
 def list_episode_metrics(project_id):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     result = (
@@ -604,7 +632,7 @@ def channel_performance_learning(limit=100):
     This is deterministic and uses no AI credits. It deliberately becomes
     more confident only as more distinct episodes collect performance data.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         return {
             "episode_count": 0,
             "confidence": "no_data",
@@ -789,7 +817,7 @@ def record_ai_usage(
     outcome,
     http_status=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     payload = {
@@ -809,7 +837,7 @@ def record_ai_usage(
 
 
 def ai_usage_today():
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     from datetime import datetime, timezone
@@ -880,7 +908,7 @@ def save_project_asset(
     content_type="application/octet-stream",
     metadata=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Cloud storage is required for project assets.")
 
     client = _client()
@@ -927,7 +955,7 @@ def save_project_asset(
 
 
 def list_project_assets(project_id, asset_type=None):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     query = (
@@ -946,7 +974,7 @@ def list_project_assets(project_id, asset_type=None):
 
 def download_project_asset(storage_path):
     """Read a private cloud asset by its stored path on the server."""
-    if not using_supabase() or not storage_path:
+    if not using_cloud_database() or not storage_path:
         raise RuntimeError("Cloud asset storage is not available.")
     return (
         _client()
@@ -957,7 +985,7 @@ def download_project_asset(storage_path):
 
 
 def signed_asset_url(storage_path, expires_in=3600):
-    if not using_supabase() or not storage_path:
+    if not using_cloud_database() or not storage_path:
         return None
 
     signed = (
@@ -1001,7 +1029,7 @@ def save_reference_asset(
     identity_lock=None,
     negative_lock=None,
 ):
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Reference uploads require the cloud database.")
 
     client = _client()
@@ -1068,7 +1096,7 @@ def add_reference_image(
     Add another approved image to an existing Visual Bible subject without
     replacing its primary reference. If no primary exists yet, this becomes it.
     """
-    if not using_supabase():
+    if not using_cloud_database():
         raise RuntimeError("Reference uploads require the cloud database.")
 
     client = _client()
@@ -1176,7 +1204,7 @@ def reference_image_paths(reference):
 
 
 def get_reference_asset(project_id, reference_type, name):
-    if not using_supabase():
+    if not using_cloud_database():
         return None
 
     result = (
@@ -1217,7 +1245,7 @@ def get_reference_asset(project_id, reference_type, name):
 
 
 def list_reference_assets(project_id):
-    if not using_supabase():
+    if not using_cloud_database():
         return []
 
     result = (
@@ -1236,7 +1264,7 @@ def list_reference_assets(project_id):
 # -------------------------------------------------------------------
 
 def catalog_summary():
-    if using_supabase():
+    if using_cloud_database():
         people = (
             _client()
             .table("catalog_people")
@@ -1297,10 +1325,12 @@ def list_catalog_people(
     playlist="",
     limit=500,
 ):
-    if using_supabase():
+    if using_cloud_database():
         query = _client().table("catalog_people").select("*")
 
-        if search:
+        if search and using_neon():
+            query = query.search_text(("name", "story_role", "bible_references"), search)
+        elif search:
             safe = search.replace("%", "")
             query = query.or_(
                 f"name.ilike.%{safe}%,"
@@ -1385,7 +1415,7 @@ def list_catalog_people(
 
 
 def list_series():
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("catalog_series")
@@ -1410,7 +1440,7 @@ def list_series():
 
 
 def get_catalog_person(person_id):
-    if using_supabase():
+    if using_cloud_database():
         result = (
             _client()
             .table("catalog_people")
@@ -1435,7 +1465,7 @@ def set_catalog_production_status(person_id, status):
     if status not in allowed:
         raise ValueError("Invalid production status.")
 
-    if using_supabase():
+    if using_cloud_database():
         payload = {
             "production_status": status,
             "completed_at": None,
@@ -1505,7 +1535,7 @@ def link_project(
         "episode_title": episode_title,
     }
 
-    if using_supabase():
+    if using_cloud_database():
         (
             _client()
             .table("project_catalog_links")
@@ -1550,12 +1580,16 @@ def _stable(prefix, *parts):
 
 def _sheet_rows(workbook, name):
     ws = workbook[name]
-    headers = [
-        str(cell.value or "").strip()
-        for cell in ws[1]
-    ]
+    if (ws.max_column or 0) > MAX_CATALOG_COLUMNS:
+        raise ValueError(f"{name} has more than {MAX_CATALOG_COLUMNS} columns.")
 
-    for row in ws.iter_rows(min_row=2, values_only=True):
+    # Do not trust a workbook's optional dimensions to describe its actual rows.
+    ws.reset_dimensions()
+    rows = ws.iter_rows(min_row=1, max_col=MAX_CATALOG_COLUMNS, values_only=True)
+    headers = [str(value or "").strip() for value in next(rows, ())]
+    for row_number, row in enumerate(rows, 1):
+        if row_number > MAX_CATALOG_ROWS:
+            raise ValueError(f"{name} has more than {MAX_CATALOG_ROWS:,} data rows.")
         if not any(value not in (None, "") for value in row):
             continue
         yield dict(zip(headers, row))
@@ -1844,7 +1878,7 @@ def seed_catalog_if_empty():
             }
         )
 
-    if using_supabase():
+    if using_cloud_database():
         client = _client()
         chunk_size = 100
 
@@ -1896,11 +1930,32 @@ def seed_catalog_if_empty():
 
 
 def import_spreadsheet(file_bytes):
-    workbook = load_workbook(
-        BytesIO(file_bytes),
-        data_only=True,
-    )
+    if len(file_bytes) > MAX_CATALOG_UPLOAD_MB * 1024 * 1024:
+        raise ValueError(f"Planning spreadsheets must be {MAX_CATALOG_UPLOAD_MB} MB or smaller.")
+    if not DEFUSEDXML:
+        raise RuntimeError("The spreadsheet parser requires defusedxml.")
 
+    try:
+        with ZipFile(BytesIO(file_bytes)) as archive:
+            entries = archive.infolist()
+            if (len(entries) > MAX_CATALOG_ZIP_ENTRIES
+                    or sum(entry.file_size for entry in entries) > MAX_CATALOG_EXPANDED_BYTES):
+                raise ValueError("The expanded planning spreadsheet is too large.")
+        with closing(load_workbook(
+            BytesIO(file_bytes), data_only=True, read_only=True, keep_links=False,
+        )) as workbook:
+            people_rows, series_rows = _read_catalog_rows(workbook)
+    except BadZipFile as exc:
+        raise ValueError("Choose a valid .xlsx workbook.") from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Could not read the planning spreadsheet.") from exc
+
+    return _save_catalog_rows(people_rows, series_rows)
+
+
+def _read_catalog_rows(workbook):
     people_rows = []
     series_rows = []
 
@@ -2131,7 +2186,11 @@ def import_spreadsheet(file_bytes):
                 }
             )
 
-    if using_supabase():
+    return people_rows, series_rows
+
+
+def _save_catalog_rows(people_rows, series_rows):
+    if using_cloud_database():
         client = _client()
 
         chunk_size = 100

@@ -44,7 +44,7 @@ Stay with us until the end to see what courage costs."""
         brief = {
             "status": "ready",
             "story_name": self.new_episode["story_name"],
-            "relevant_reference_excerpts": [],
+            "relevant_reference_excerpts": [{"excerpt": "Private-only transcript marker"}],
         }
         captured = {}
 
@@ -71,16 +71,25 @@ Stay with us until the end to see what courage costs."""
         self.assertIn('    {\n      "reference": "",', prompt)
         self.assertIn('"story_universe": {', prompt)
         self.assertIn('"series_opportunities": [', prompt)
+        self.assertNotIn("Private-only transcript marker", prompt)
 
 
-    def test_saved_brief_is_reused_in_writers_room(self):
+    def test_writers_room_provider_context_excludes_saved_private_excerpts(self):
         brief = {"status": "ready", "story_name": "Ruth", "relevant_reference_excerpts": [
-            {"relevance_score": 12, "excerpt": "Test reference style example"}
+            {"relevance_score": 12, "excerpt": "Private-only transcript marker"}
         ]}
         project = dict(self.new_episode, style_brief_json=brief)
-        result = reference_library.writer_reference_context(project)
-        self.assertEqual(result["prepared_story_style"], brief)
-        self.assertEqual(result["relevant_reference_excerpts"], brief["relevant_reference_excerpts"])
+        sample = "This is the story of Daniel in Babylon. Daniel faced an impossible choice."
+        with (
+            patch.object(reference_library, "load_reference_corpus", return_value=sample),
+            patch.object(reference_library, "active_reference_corpus") as private_source,
+            patch.object(workflow, "get_project", return_value=project),
+            patch.object(workflow, "channel_performance_learning", return_value={}),
+        ):
+            _, prompt = workflow._writer_room_script_prompt("episode-new")
+        self.assertIn(sample, prompt)
+        self.assertNotIn("Private-only transcript marker", prompt)
+        private_source.assert_not_called()
 
     def test_old_work_in_progress_remains_accessible(self):
         legacy = dict(self.new_episode, treatment_json={"core_story": "Existing story"})
@@ -95,21 +104,20 @@ Stay with us until the end to see what courage costs."""
             with self.assertRaisesRegex(RuntimeError, "No reference transcripts"):
                 reference_library.prepare_story_style(self.new_episode)
 
-    def test_private_corpus_is_cached_between_episodes(self):
+    def test_private_corpus_is_checked_again_after_session_access_changes(self):
         row = {
             "source_text": "The saved transcript collection",
             "source_name": "private references",
         }
-        reference_library.clear_reference_corpus_cache()
-        try:
-            with patch("db.load_private_style_corpus", return_value=row) as load:
-                first = reference_library.active_reference_corpus()
-                second = reference_library.active_reference_corpus()
-                load.assert_called_once()
-                self.assertEqual(first, second)
-                self.assertEqual(first[0], row["source_text"])
-        finally:
-            reference_library.clear_reference_corpus_cache()
+        with (
+            patch("db.load_private_style_corpus", side_effect=[row, None]) as load,
+            patch.object(reference_library, "load_reference_corpus", return_value="Packaged text"),
+        ):
+            first = reference_library.active_reference_corpus()
+            second = reference_library.active_reference_corpus()
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual(first[0], row["source_text"])
+        self.assertEqual(second[0], "Packaged text")
 
     def test_private_reference_status_tracks_completeness(self):
         with patch.object(reference_library, "active_reference_corpus",

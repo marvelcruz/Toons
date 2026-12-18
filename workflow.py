@@ -3,14 +3,18 @@ import os
 import re
 import time
 import hashlib
+from itertools import islice
 
 from db import (
+    claim_episode_preparation,
+    release_episode_preparation,
     get_project,
     get_catalog_person,
     list_catalog_people,
     load_json,
     save_json,
     record_ai_usage,
+    consume_ai_request,
     list_project_assets,
     save_project_asset,
     download_project_asset,
@@ -23,6 +27,7 @@ from story_catalog import (
 )
 from scene_planner import make_scene_plan
 from runtime_contract import (
+    audio_duration_seconds,
     script_narration_text,
     script_fingerprint,
     script_runtime_report,
@@ -37,6 +42,13 @@ from reference_library import (
     writer_reference_context,
     prepare_story_style,
 )
+
+
+def _provider_post(*args, **kwargs):
+    import requests
+
+    consume_ai_request()
+    return requests.post(*args, **kwargs)
 
 
 def _api_keys():
@@ -231,7 +243,7 @@ def diagnose_retention_connections():
             }
             if model.startswith(("gemini-3", "gemini-4")):
                 config["thinkingConfig"] = {"thinkingLevel": "low"}
-            response = requests.post(
+            response = _provider_post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={"x-goog-api-key": google_keys[name], "Content-Type": "application/json"},
                 json={
@@ -259,7 +271,7 @@ def diagnose_retention_connections():
         results.append({"provider": "OPENROUTER", "status": "NOT CONFIGURED"})
     else:
         try:
-            response = requests.post(
+            response = _provider_post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {openrouter_keys[0]['value']}",
@@ -392,7 +404,7 @@ def _call_claude_json(system_prompt, user_prompt, temperature=0.3, section="gene
     }
 
     try:
-        response = requests.post(
+        response = _provider_post(
             "https://api.anthropic.com/v1/messages",
             headers={
                 "x-api-key": key,
@@ -502,7 +514,7 @@ def _call_qwen_json(system_prompt, user_prompt, temperature=0.3, section="genera
         "temperature": temperature,
         "max_tokens": 16384,
         "response_format": {"type": "json_object"},
-        "provider": {"require_parameters": True},
+        "provider": {"require_parameters": True, "data_collection": "deny", "zdr": True},
     }
 
     # One OpenRouter collaborator, backed by a pool of authorized keys.
@@ -514,7 +526,7 @@ def _call_qwen_json(system_prompt, user_prompt, temperature=0.3, section="genera
 
         for attempt in range(2):
             try:
-                response = requests.post(
+                response = _provider_post(
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers={
                         "Authorization": f"Bearer {key}",
@@ -868,7 +880,7 @@ def _call_gemini_only(system_prompt, user_prompt, temperature=0.3, section="gene
                 f"{model}:generateContent"
             )
             try:
-                response = requests.post(
+                response = _provider_post(
                     url,
                     headers={
                         "x-goog-api-key": key,
@@ -996,7 +1008,7 @@ def _fast_treatment_json(system_prompt, user_prompt, temperature=0.25, progress=
         announce(f"Checking Gemini once with {model}; Scripture search is enabled.")
         started = time.monotonic()
         try:
-            response = requests.post(
+            response = _provider_post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={
                     "x-goog-api-key": entry["value"],
@@ -1101,7 +1113,7 @@ def _fast_treatment_json(system_prompt, user_prompt, temperature=0.25, progress=
         )
         started = time.monotonic()
         try:
-            response = requests.post(
+            response = _provider_post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {entry['value']}",
@@ -1121,7 +1133,7 @@ def _fast_treatment_json(system_prompt, user_prompt, temperature=0.25, progress=
                     "temperature": temperature,
                     "max_tokens": 8192,
                     "response_format": {"type": "json_object"},
-                    "provider": {"require_parameters": True},
+                    "provider": {"require_parameters": True, "data_collection": "deny", "zdr": True},
                 },
                 timeout=(8, 55),
             )
@@ -1748,7 +1760,7 @@ def prepare_episode_style(project_id):
 
 def develop_treatment(project_id, progress=None):
     p = get_project(project_id)
-    style_brief = _require_prepared_story_style(p)
+    _require_prepared_story_style(p)
     target_minutes = float(p['target_minutes'])
     target_seconds = int(round(target_minutes * 60))
     channel_learning = channel_performance_learning()
@@ -1796,13 +1808,10 @@ dramatic question, scripture scope and reason to exist. Avoid duplicate episodes
 CHANNEL PERFORMANCE LEARNING:
 {json.dumps(channel_learning, indent=2)}
 
-SAVED STORY-SPECIFIC STYLE BRIEF (APPROVED BEFORE WRITING):
-{json.dumps(style_brief or {}, ensure_ascii=False)}
-
 TESTED STORYTELLING REFERENCE PLAYBOOK:
 {reference_playbook}
 
-RELEVANT EXCERPTS FROM THE TESTED TRANSCRIPT CORPUS:
+RELEVANT EXCERPTS FROM THE PACKAGED TRANSCRIPT CORPUS:
 {json.dumps(reference_context.get("relevant_reference_excerpts", []), ensure_ascii=False, indent=2)}
 
 REFERENCE-CORPUS RULES:
@@ -2486,7 +2495,7 @@ def _fast_retention_json(system_prompt, user_prompt, *, task="review", progress=
         announce("Trying OpenRouter's retention model (single bounded request).")
         started = time.monotonic()
         try:
-            response = requests.post(
+            response = _provider_post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {key_entry['value']}",
@@ -2506,7 +2515,7 @@ def _fast_retention_json(system_prompt, user_prompt, *, task="review", progress=
                     "temperature": 0.15 if is_review else 0.25,
                     "max_tokens": token_limit,
                     "response_format": {"type": "json_object"},
-                    "provider": {"require_parameters": True},
+                    "provider": {"require_parameters": True, "data_collection": "deny", "zdr": True},
                 },
                 timeout=(8, openrouter_timeout),
             )
@@ -2591,7 +2600,7 @@ def _fast_retention_json(system_prompt, user_prompt, *, task="review", progress=
         )
         started = time.monotonic()
         try:
-            response = requests.post(
+            response = _provider_post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 headers={
                     "x-goog-api-key": gemini_key["value"],
@@ -3013,7 +3022,7 @@ def _fast_visual_bible_json(system_prompt, user_prompt, pass_name,
         entry = keys[0]
         seconds = max(1, min(45, deadline - time.monotonic() - 20))
         try:
-            resp = requests.post(
+            resp = _provider_post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {entry['value']}",
@@ -3031,7 +3040,7 @@ def _fast_visual_bible_json(system_prompt, user_prompt, pass_name,
                          "never a plain string."},
                     ],
                     "response_format": {"type": "json_object"},
-                    "provider": {"require_parameters": True},
+                    "provider": {"require_parameters": True, "data_collection": "deny", "zdr": True},
                     "max_tokens": 12000,
                     "temperature": 0.2,
                 },
@@ -3091,7 +3100,7 @@ def _fast_visual_bible_json(system_prompt, user_prompt, pass_name,
             if gemini_model.startswith(("gemini-3", "gemini-4")):
                 gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
             try:
-                resp = requests.post(
+                resp = _provider_post(
                     "https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{gemini_model}:generateContent",
                     headers={
@@ -3410,6 +3419,113 @@ def narration_text(project_id):
     return script_narration_text(script)
 
 
+def save_episode_narration(project, voice_id="Algenib", style_instruction="", *, require_matching_duration=False):
+    script = load_json(project, "script_json", {})
+    text = script_narration_text(script)
+    if not text or not script_runtime_report(script, project["target_minutes"])["matches_target"]:
+        raise RuntimeError("The approved script must match the episode runtime before recording.")
+
+    audio = generate_tts_bytes(text, voice_id=voice_id, style_instruction=style_instruction)
+    duration = audio_duration_seconds(audio)
+    if require_matching_duration and not audio_runtime_report(duration, project["target_minutes"])["matches_target"]:
+        raise EpisodePreparationPaused(
+            "Narration needs a pacing adjustment. Generate a runtime-matched recording "
+            "in Narration Audio, then resume preparation."
+        )
+    save_project_asset(
+        project_id=project["id"],
+        asset_type="narration_audio",
+        name="Narration",
+        file_bytes=audio,
+        filename=f"{project['id']}_narration.wav",
+        content_type="audio/wav",
+        metadata={
+            "voice": voice_id,
+            "voice_direction": style_instruction,
+            "duration_seconds": duration,
+            "word_count": len(text.split()),
+            "script_fingerprint": script_fingerprint(script),
+        },
+    )
+    return audio
+
+
+class EpisodePreparationPaused(RuntimeError):
+    """A production decision is needed before episode preparation can continue."""
+
+
+def prepare_youtube_episode(project_id, *, approved_script=None, voice_id="Algenib", progress=None):
+    """Resume saved preparation stages, with script approval before production."""
+    def current_project():
+        project = get_project(project_id)
+        if not project or project.get("status") == "archived":
+            raise EpisodePreparationPaused("Open an active episode to prepare it.")
+        if approved_script is not None:
+            script = load_json(project, "script_json", {})
+            if not script or script_fingerprint(script) != approved_script:
+                raise EpisodePreparationPaused("The script changed. Review the current script and approve it again.")
+        return project
+
+    def run_stage(label, action, **kwargs):
+        if progress:
+            progress(label)
+        action(project_id, **kwargs)
+        return current_project()
+
+    run_id = claim_episode_preparation(project_id)
+    try:
+        project = current_project()
+        if approved_script is None:
+            if not load_json(project, "script_json", {}):
+                if not load_json(project, "treatment_json", {}):
+                    brief = load_json(project, "style_brief_json", {})
+                    if brief.get("status") != "ready":
+                        run_stage("Preparing story research", prepare_episode_style)
+                    project = run_stage("Writing the treatment", develop_treatment)
+                room = load_json(project, "writer_room_json", {})
+                if room.get("status") == "master_needs_runtime_repair":
+                    project = run_stage("Adjusting the script runtime", repair_master_runtime)
+                else:
+                    if room.get("status") not in {"drafts_scored", "master_ready"}:
+                        run_stage("Writing and comparing script drafts", generate_writer_room)
+                    project = run_stage("Preparing the master script", synthesize_writer_room)
+                if not load_json(project, "script_json", {}):
+                    raise EpisodePreparationPaused(
+                        "The master script needs a runtime adjustment. Open Story & Script to review it."
+                    )
+            if not load_json(project, "critique_json", {}):
+                run_stage("Reviewing viewer retention", critique_script)
+            return
+
+        if not load_json(project, "critique_json", {}):
+            raise EpisodePreparationPaused("Run the retention review before approving production.")
+        script = load_json(project, "script_json", {})
+        if not script_runtime_report(script, project["target_minutes"])["matches_target"]:
+            raise EpisodePreparationPaused("Adjust the approved script to match the episode runtime.")
+        if not load_json(project, "character_bible_json", {}):
+            project = run_stage("Building the Visual Bible", build_character_bible)
+
+        recordings = list_project_assets(project_id, "narration_audio")
+        metadata = load_json(recordings[0], "metadata_json", {}) if recordings else {}
+        if metadata.get("script_fingerprint") != approved_script or not audio_runtime_report(
+            metadata.get("duration_seconds"), project["target_minutes"]
+        )["matches_target"]:
+            if progress:
+                progress("Recording narration")
+            save_episode_narration(project, voice_id=voice_id, require_matching_duration=True)
+            project = current_project()
+
+        if not load_json(project, "scenes_json", {}).get("scenes"):
+            project = run_stage("Creating Flow scene prompts", plan_scenes)
+        if not load_json(project, "package_json", {}):
+            run_stage("Preparing YouTube titles, description and thumbnail direction", make_package)
+    finally:
+        try:
+            release_episode_preparation(project_id, run_id)
+        except Exception as exc:
+            print(f"[ToonScripture] Could not release preparation lock: {type(exc).__name__}", flush=True)
+
+
 # Gemini's published prebuilt studio voices are stable identifiers. They should
 # never depend on a dynamic API listing call or the selected project's quota.
 GEMINI_PREBUILT_VOICES = (
@@ -3475,12 +3591,13 @@ def list_tts_voices(include_extended=False):
         from google import genai
 
         client = genai.Client(api_key=key)
+        consume_ai_request()
         page = client.voices.list(page_size=100)
         seen = {entry["id"].lower() for entry in prebuilt}
         # Keep the in-app dropdown manageable. The full catalogue can be
         # browsed in AI Studio; don't request thousands of voices on every load.
         extended = []
-        for voice in page:
+        for voice in islice(page, 100):
             data = (
                 voice.model_dump()
                 if hasattr(voice, "model_dump")
@@ -3553,6 +3670,7 @@ def generate_tts_bytes(
         }
     ]
 
+    consume_ai_request()
     response = client.models.generate_content(
         model=model,
         contents=[
@@ -3643,6 +3761,7 @@ Use "regenerate" when identity, scene action, spatial logic, environment, costum
     client = genai.Client(api_key=key)
     preferred = os.getenv("GEMINI_VISION_MODEL", "gemini-3.8-flash")
 
+    consume_ai_request()
     response = client.models.generate_content(
         model=preferred,
         contents=[

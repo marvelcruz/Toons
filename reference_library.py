@@ -25,24 +25,14 @@ def load_reference_corpus():
         return ""
 
 
-@lru_cache(maxsize=1)
 def active_reference_corpus():
-    """Load the approved transcript library once per server process.
-
-    The same private corpus is reused across episodes. Clear this cache only
-    when an administrator replaces the source material.
-    """
+    """Read private transcripts with the current session's authorization."""
     from db import load_private_style_corpus
 
     row = load_private_style_corpus()
     if row and isinstance(row.get("source_text"), str) and row["source_text"].strip():
         return row["source_text"], "private Supabase reference library"
     return load_reference_corpus(), "packaged reference excerpts"
-
-
-def clear_reference_corpus_cache():
-    """Refresh the process cache after an administrator replaces the corpus."""
-    active_reference_corpus.cache_clear()
 
 
 def reference_source_status(corpus=None, origin=None):
@@ -248,28 +238,16 @@ def relevant_reference_excerpts(
 
 
 def writer_reference_context(project, treatment=None):
-    playbook = load_reference_playbook()
-    saved_brief = project.get("style_brief_json")
-    if isinstance(saved_brief, str):
-        try:
-            saved_brief = json.loads(saved_brief)
-        except ValueError:
-            saved_brief = {}
-    if isinstance(saved_brief, dict) and saved_brief.get("status") == "ready":
-        return {
-            "playbook": playbook,
-            "prepared_story_style": saved_brief,
-            "relevant_reference_excerpts": saved_brief.get("relevant_reference_excerpts", []),
-            "usage_rules": saved_brief.get("usage_rules", []),
-        }
+    """Build provider context exclusively from public, packaged references."""
     excerpts = relevant_reference_excerpts(
         story_name=project.get("story_name"),
         bible_reference=project.get("bible_reference"),
         treatment=treatment or {},
+        corpus=load_reference_corpus(),
     )
 
     return {
-        "playbook": playbook,
+        "playbook": load_reference_playbook(),
         "relevant_reference_excerpts": excerpts,
         "usage_rules": [
             "Treat the playbook as required storytelling craft guidance.",

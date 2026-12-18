@@ -6,21 +6,44 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
 
       - name: Check Python files
         run: python -m py_compile app.py db.py workflow.py prompt_composer.py story_catalog.py reference_library.py
 
-      - name: Test bounded retention reviews and script safety
+      - name: Run Python tests
         run: python -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Test Supabase policies in PostgreSQL
+        run: |
+          sudo systemctl start postgresql
+          cat tests/supabase_fixture.sql supabase_schema.sql \
+            supabase/migrations/20261218000000_workspace_security.sql \
+            tests/supabase_permissions.sql | sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1
+
+      - name: Test Neon application role in PostgreSQL
+        env:
+          TOONS_TEST_NEON_DSN: postgresql://toons_app:toons_ci_fixture@127.0.0.1/toons_neon_ci
+        run: |
+          sudo -u postgres createdb toons_neon_ci
+          sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 -d toons_neon_ci -c "CREATE ROLE toons_app LOGIN PASSWORD 'toons_ci_fixture'"
+          cat neon_schema.sql neon_permissions.sql |
+            sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 -d toons_neon_ci
+          python -m unittest discover -s tests -p test_neon_migration.py -v

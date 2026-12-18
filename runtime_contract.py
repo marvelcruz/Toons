@@ -6,13 +6,24 @@ Word counts estimate speaking time; only measured audio can confirm it.
 from __future__ import annotations
 
 import hashlib
-
-
+import io
+import wave
 
 DEFAULT_WORDS_PER_MINUTE = 150
 WORD_TOLERANCE = 0.08
 AUDIO_TOLERANCE = 0.08
 
+
+def audio_duration_seconds(audio_bytes):
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
+            frames = wav.getnframes()
+            rate = wav.getframerate()
+            if rate:
+                return round(frames / rate, 2)
+    except (EOFError, OSError, wave.Error):
+        pass
+    return None
 
 def script_narration_text(script: dict) -> str:
     """Return the text spoken by the narrator in the existing script schema."""

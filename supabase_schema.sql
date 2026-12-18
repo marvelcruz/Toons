@@ -3,6 +3,13 @@
 
 create extension if not exists pgcrypto;
 
+create table if not exists public.admin_users (
+  user_id uuid primary key references auth.users(id) on delete cascade
+);
+
+alter table public.admin_users enable row level security;
+revoke all on public.admin_users from public, anon, authenticated;
+
 create table if not exists public.projects (
   id text primary key,
   story_name text not null,
@@ -96,10 +103,6 @@ alter table public.catalog_series enable row level security;
 alter table public.project_catalog_links enable row level security;
 alter table public.references_library enable row level security;
 
--- ToonScripture is currently a private single-user production tool.
--- Server-side app access should use the Supabase service role key.
-
-
 create table if not exists public.project_assets (
   id uuid primary key default gen_random_uuid(),
   project_id text not null references public.projects(id) on delete cascade,
@@ -123,6 +126,9 @@ create table if not exists public.episode_metrics (
   recorded_at timestamptz default now()
 );
 
+alter table public.project_assets enable row level security;
+alter table public.episode_metrics enable row level security;
+
 create index if not exists idx_project_assets_project
   on public.project_assets(project_id);
 
@@ -132,8 +138,7 @@ create index if not exists idx_project_assets_type
 create index if not exists idx_episode_metrics_project
   on public.episode_metrics(project_id, recorded_at desc);
 
--- Runtime access is protected by authenticated-admin RLS policies
--- applied to the connected Supabase project.
+-- Apply the workspace security migration after bootstrapping this schema.
 
 -- -------------------------------------------------------------------
 -- Story Catalog Architect

@@ -1,0 +1,11 @@
+streamlit[auth]>=1.66
+google-genai>=2.28.0
+openpyxl>=3.1.0
+python-dotenv>=1.0
+requests>=2.32
+supabase>=2.15
+defusedxml>=0.7.1
+psycopg[binary]>=3.2
+boto3>=1.35
+# Cryptography 49+ publishes macOS wheels for Apple Silicon only.
+cryptography<49; sys_platform == "darwin" and platform_machine == "x86_64"

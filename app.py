@@ -1,10 +1,12 @@
 import json
-import io
-import wave
 from html import escape
 import streamlit as st
 
 from db import (
+    MAX_CATALOG_UPLOAD_MB,
+    auth_current_admin,
+    auth_sign_in,
+    auth_sign_out,
     init_db,
     list_projects,
     get_project,
@@ -25,7 +27,6 @@ from db import (
     reference_image_paths,
     get_reference_asset,
     list_reference_assets,
-    save_project_asset,
     list_project_assets,
     signed_asset_url,
     save_episode_metrics,
@@ -33,6 +34,8 @@ from db import (
     save_private_style_corpus,
     channel_performance_learning,
     ai_usage_today,
+    using_cloud_database,
+    using_neon,
     using_supabase,
 )
 from story_catalog import (
@@ -62,13 +65,14 @@ from workflow import (
     analyze_catalog_person_structure,
     narration_text,
     list_tts_voices,
-    generate_tts_bytes,
+    save_episode_narration,
+    prepare_youtube_episode,
+    EpisodePreparationPaused,
     review_scene_frame,
 )
 from prompt_composer import compose_scene_package, reference_summary
-from reference_library import clear_reference_corpus_cache
 from runtime_contract import (
-    script_runtime_report, audio_runtime_report, runtime_label,
+    audio_duration_seconds, script_runtime_report, audio_runtime_report, runtime_label,
     script_fingerprint,
 )
 
@@ -77,6 +81,58 @@ st.set_page_config(
     page_icon="🎬",
     layout="wide",
 )
+
+if using_neon():
+    from google_auth import google_admin_subject
+
+    if not google_admin_subject(st.user):
+        st.title("Sign in to ToonScripture")
+        if getattr(st.user, "is_logged_in", False):
+            st.info("Use the approved Google account to open this workspace.")
+            if st.button("Sign out of this session"):
+                st.session_state.clear()
+                st.logout()
+        elif st.button("Sign in with Google"):
+            st.login()
+        st.stop()
+    if st.sidebar.button("Sign out", key="admin_sign_out"):
+        st.session_state.clear()
+        st.logout()
+else:
+    if not using_supabase():
+        st.error("Configure Supabase Auth before opening the workspace.")
+        st.stop()
+
+    try:
+        admin = auth_current_admin()
+    except PermissionError:
+        auth_sign_out()
+        admin = None
+    except Exception:
+        st.error("The sign-in service is temporarily unavailable. Refresh to retry.")
+        if st.button("Clear session and sign in again", key="admin_reset_session"):
+            auth_sign_out()
+            st.rerun()
+        st.stop()
+
+    if admin is None:
+        st.title("Sign in to ToonScripture")
+        with st.form("admin_sign_in", clear_on_submit=True):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in")
+        if submitted and email.strip() and password:
+            try:
+                auth_sign_in(email, password)
+            except Exception:
+                st.error("Sign-in failed. Check your credentials and workspace access.")
+            else:
+                st.rerun()
+        st.stop()
+
+    if st.sidebar.button("Sign out", key="admin_sign_out"):
+        auth_sign_out()
+        st.rerun()
 
 # ToonScripture Studio OS — presentation styles only.
 # All story, AI, persistence and production logic remains unchanged.
@@ -658,7 +714,14 @@ PIPELINE_SECTIONS = [
 if "main_section" not in st.session_state:
     st.session_state.main_section = "🏠 Home"
 
-init_db()
+try:
+    if not using_neon() or not st.session_state.get("_neon_workspace_ready"):
+        init_db()
+        if using_neon():
+            st.session_state["_neon_workspace_ready"] = True
+except Exception:
+    st.error("The workspace database is unavailable or its migration is still being verified.")
+    st.stop()
 st.session_state["_toonscripture_db_degraded"] = False
 
 
@@ -666,7 +729,7 @@ st.session_state["_toonscripture_db_degraded"] = False
 # CLOUD WORKSPACE
 # =========================================================
 
-if using_supabase() and not st.session_state.get("_catalog_seed_checked"):
+if using_cloud_database() and not st.session_state.get("_catalog_seed_checked"):
     try:
         seed_catalog_if_empty()
         st.session_state["_catalog_seed_checked"] = True
@@ -680,18 +743,6 @@ if using_supabase() and not st.session_state.get("_catalog_seed_checked"):
 # =========================================================
 # HELPERS
 # =========================================================
-
-def audio_duration_seconds(audio_bytes):
-    try:
-        with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
-            frames = wav.getnframes()
-            rate = wav.getframerate()
-            if rate:
-                return round(frames / rate, 2)
-    except Exception:
-        pass
-    return None
-
 
 def style_prepared_or_legacy(project):
     if not project:
@@ -736,6 +787,75 @@ def next_step(project):
     if not project.get("package_json"):
         return "Create the YouTube title, thumbnail direction and description."
     return "This episode is fully prepared for production and publishing."
+
+
+def render_episode_preparation(project):
+    script = load_json(project, "script_json", {})
+    ready_to_review = bool(script and load_json(project, "critique_json", {}))
+    approval = None
+    voice_id = "Algenib"
+    project_id = project["id"]
+
+    with st.container(border=True):
+        st.subheader("YouTube episode preparation")
+        if ready_to_review:
+            fingerprint = script_fingerprint(script)
+            recordings = list_project_assets(project_id, "narration_audio")
+            metadata = load_json(recordings[0], "metadata_json", {}) if recordings else {}
+            if (
+                metadata.get("script_fingerprint") == fingerprint
+                and audio_runtime_report(metadata.get("duration_seconds"), project["target_minutes"])["matches_target"]
+                and all(project.get(key) for key in ("character_bible_json", "scenes_json", "package_json"))
+            ):
+                st.success("Production assets and the YouTube package are ready to export.")
+                return
+
+            if st.button("Open script and retention review", key=f"open_review_{project_id}"):
+                st.session_state.story_step = "3. Check viewer retention"
+                st.session_state.main_section = "✍️ Story & Script"
+                st.rerun()
+            if st.checkbox(
+                "I reviewed this version of the script and approve it for production",
+                key=f"approve_preparation_{project_id}_{fingerprint}",
+            ):
+                approval = fingerprint
+            voices = {entry["id"]: entry["display_name"] for entry in list_tts_voices()}
+            voice_ids = list(voices)
+            voice_id = st.selectbox(
+                "Narrator voice for new audio",
+                voice_ids,
+                index=voice_ids.index("Algenib"),
+                format_func=voices.__getitem__,
+                key=f"preparation_voice_{project_id}",
+            )
+            st.caption("Prepares the Visual Bible, narration, Flow scene prompts, and YouTube metadata.")
+            label = "Prepare production assets"
+        else:
+            st.caption("Prepares the research, treatment, master script, and retention review.")
+            label = "Prepare script for review"
+
+        if st.button(
+            label, key=f"run_preparation_{project_id}", disabled=ready_to_review and approval is None,
+        ):
+            with st.status("Preparing episode", expanded=True) as status:
+                try:
+                    prepare_youtube_episode(
+                        project_id, approved_script=approval, voice_id=voice_id, progress=st.write,
+                    )
+                except EpisodePreparationPaused as exc:
+                    status.update(label="Episode preparation paused", state="error")
+                    st.warning(str(exc))
+                except Exception:
+                    status.update(label="Episode preparation stopped", state="error")
+                    st.error("Resume preparation to retry the unfinished stage.")
+                else:
+                    status.update(label="Episode preparation complete", state="complete")
+                    if approval is None:
+                        st.session_state.story_step = "3. Check viewer retention"
+                        st.session_state.main_section = "✍️ Story & Script"
+                    else:
+                        st.session_state.main_section = "📦 Export"
+                    st.rerun()
 
 
 def go_to_story_step(value):
@@ -944,10 +1064,10 @@ with st.sidebar:
             f"""
             <div class="ts-projectbar">
                 <div class="ts-eyebrow">Current episode</div>
-                <strong>{project['story_name']}</strong><br>
+                <strong>{escape(str(project['story_name']))}</strong><br>
                 <span class="ts-muted">
-                    {project.get('bible_reference') or 'Bible reference not set'} ·
-                    {project.get('target_minutes', 0)} min
+                    {escape(str(project.get('bible_reference') or 'Bible reference not set'))} ·
+                    {escape(str(project.get('target_minutes', 0)))} min
                 </span>
             </div>
             """,
@@ -1640,6 +1760,8 @@ with page_root.container():
                 st.session_state.main_section = next_destination
                 st.rerun()
 
+            render_episode_preparation(project)
+
         if active_projects:
             st.markdown(
                 '<div class="ts-section-heading"><h3>Your productions</h3>'
@@ -1719,19 +1841,24 @@ with page_root.container():
                 "Choose the planning spreadsheet",
                 type=["xlsx"],
                 key="catalog_upload",
+                max_upload_size=MAX_CATALOG_UPLOAD_MB,
             )
             if upload and st.button(
                 "Import my story catalogue",
                 type="primary",
                 use_container_width=True,
             ):
-                with st.spinner("Adding your stories to ToonScripture..."):
-                    result = import_spreadsheet(upload.getvalue())
-                st.success(
-                    f"Done. {result['people_total']} story/character entries "
-                    f"and {result['series_total']} series were added."
-                )
-                st.rerun()
+                try:
+                    with st.spinner("Adding your stories to ToonScripture..."):
+                        result = import_spreadsheet(upload.getvalue())
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.success(
+                        f"Done. {result['people_total']} story/character entries "
+                        f"and {result['series_total']} series were added."
+                    )
+                    st.rerun()
         else:
             if st.button(
                 "＋ Start a new episode",
@@ -1958,7 +2085,6 @@ with page_root.container():
                         save_private_style_corpus(
                             source_upload.name, text_source
                         )
-                        clear_reference_corpus_cache()
                         st.session_state.pop(f"_style_auto_attempted_{project['id']}", None)
                         st.session_state.pop(f"_style_auto_error_{project['id']}", None)
                         st.success("Private reference library saved.")
@@ -3620,32 +3746,10 @@ with page_root.container():
                         st.error("Connect AI from the sidebar first.")
                     else:
                         with st.spinner("Creating narration audio..."):
-                            audio_bytes = generate_tts_bytes(
-                                full_narration,
+                            audio_bytes = save_episode_narration(
+                                project,
                                 voice_id=selected_voice,
                                 style_instruction=voice_direction,
-                            )
-
-                            saved_audio = save_project_asset(
-                                project_id=project["id"],
-                                asset_type="narration_audio",
-                                name="Narration",
-                                file_bytes=audio_bytes,
-                                filename=f"{project['id']}_narration.wav",
-                                content_type="audio/wav",
-                                metadata={
-                                    "voice": selected_voice,
-                                    "voice_direction": voice_direction,
-                                    "duration_seconds": audio_duration_seconds(
-                                        audio_bytes
-                                    ),
-                                    "word_count": len(
-                                        full_narration.split()
-                                    ),
-                                    "script_fingerprint": script_fingerprint(
-                                        load_json(project, "script_json", {})
-                                    ),
-                                },
                             )
 
                         st.session_state[

@@ -4,6 +4,9 @@ headless = true
 [browser]
 gatherUsageStats = false
 
+[secrets]
+files = ["~/.streamlit/secrets.toml", ".streamlit/secrets.toml", "/etc/secrets/toons-google.toml"]
+
 [theme]
 base = "light"
 primaryColor = "#5066A9"
